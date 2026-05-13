@@ -1,8 +1,12 @@
 """Python unused detection via ruff (F401=unused imports, F841=unused vars)."""
 
+from __future__ import annotations
+
 import json
 import re
-import subprocess
+import shutil
+import subprocess  # nosec B404
+import sys
 from pathlib import Path
 
 from desloppify.base.discovery.source import collect_exclude_dirs as _collect_exclude_dirs
@@ -148,15 +152,29 @@ def _try_ruff(path: Path, category: str) -> list[dict] | None:
         return []
 
     exclude_dirs = _collect_exclude_dirs(path)
-    cmd = [
-        "ruff",
-        "check",
-        "--select",
-        ",".join(select),
-        "--output-format",
-        "json",
-        "--no-fix",
-    ]
+    ruff_executable = shutil.which("ruff")
+    if ruff_executable:
+        cmd = [
+            ruff_executable,
+            "check",
+            "--select",
+            ",".join(select),
+            "--output-format",
+            "json",
+            "--no-fix",
+        ]
+    else:
+        cmd = [
+            sys.executable,
+            "-m",
+            "ruff",
+            "check",
+            "--select",
+            ",".join(select),
+            "--output-format",
+            "json",
+            "--no-fix",
+        ]
     if exclude_dirs:
         cmd.extend(["--exclude", ",".join(exclude_dirs)])
     cmd.append(str(path))
@@ -168,10 +186,12 @@ def _try_ruff(path: Path, category: str) -> list[dict] | None:
             text=True,
             cwd=get_project_root(),
             timeout=60,
-        )
+        )  # nosec B603
     except (FileNotFoundError, subprocess.TimeoutExpired):
         return None
 
+    if result.returncode not in (0, 1):
+        return None
     if not result.stdout.strip():
         return []
 
@@ -190,12 +210,12 @@ def _try_pyflakes(path: Path, category: str) -> list[dict] | None:
     """Fallback: try pyflakes for unused detection."""
     try:
         result = subprocess.run(
-            ["pyflakes", str(path)],
+            [sys.executable, "-m", "pyflakes", str(path)],
             capture_output=True,
             text=True,
             cwd=get_project_root(),
             timeout=60,
-        )
+        )  # nosec B603
     except (FileNotFoundError, subprocess.TimeoutExpired):
         return None
 

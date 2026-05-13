@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,8 +11,7 @@ from unittest.mock import patch
 
 import pytest
 
-from desloppify.languages._framework.generic import (
-    capability_report,
+from desloppify.languages._framework.generic_support.core import (
     generic_lang,
     make_file_finder,
     make_tool_phase,
@@ -22,11 +22,10 @@ from desloppify.languages._framework.generic import (
     parse_json,
     parse_rubocop,
 )
-from desloppify.languages._framework.generic_parts.parsers import ToolParserError
-from desloppify.languages._framework.generic_parts.tool_factories import (
-    make_generic_fixer,
-)
+from desloppify.languages._framework.generic_parts.tool_factories import make_detect_fn
+from desloppify.languages._framework.generic_parts.parsers import ToolParserError, parse_phpstan
 from desloppify.languages._framework.generic_parts.tool_runner import (
+    resolve_command_argv,
     run_tool_result,
 )
 from desloppify.languages._framework.generic_parts.tool_spec import (
@@ -42,8 +41,8 @@ def _cleanup_registry():
     accidentally remove built-in languages during cleanup (module-level
     ``@register_lang`` decorators won't re-fire on re-import).
     """
-    from desloppify.languages._framework import registry_state
-    from desloppify.languages._framework.discovery import load_all
+    from desloppify.languages._framework.registry import state as registry_state
+    from desloppify.languages._framework.registry.discovery import load_all
 
     # Ensure built-in plugins are loaded before snapshotting, so the
     # snapshot includes them and cleanup only removes test-specific entries.
@@ -235,6 +234,71 @@ class TestParseEslint:
             parse_eslint("not json", Path("."))
 
 
+class TestParsePhpstan:
+    def test_extracts_messages(self):
+        data = {
+            "totals": {"errors": 2},
+            "files": {
+                "/app/src/Foo.php": {
+                    "messages": [
+                        {"message": "Call to undefined method Bar::baz().", "line": 10},
+                        {"message": "Variable $x might not be defined.", "line": 25},
+                    ]
+                },
+                "/app/src/Bar.php": {
+                    "messages": [
+                        {"message": "Parameter #1 expects int, string given.", "line": 5},
+                    ]
+                },
+            },
+        }
+        entries = parse_phpstan(json.dumps(data), Path("."))
+        assert len(entries) == 3
+        assert entries[0] == {
+            "file": "/app/src/Foo.php",
+            "line": 10,
+            "message": "Call to undefined method Bar::baz().",
+        }
+        assert entries[2] == {
+            "file": "/app/src/Bar.php",
+            "line": 5,
+            "message": "Parameter #1 expects int, string given.",
+        }
+
+    def test_empty_files(self):
+        assert parse_phpstan(json.dumps({"files": {}}), Path(".")) == []
+
+    def test_empty_messages_list(self):
+        data = {"files": {"/app/src/Foo.php": {"messages": []}}}
+        assert parse_phpstan(json.dumps(data), Path(".")) == []
+
+    def test_skips_non_dict_messages(self):
+        data = {
+            "files": {
+                "/app/src/Foo.php": {
+                    "messages": [
+                        "unexpected string",
+                        {"message": "Real error", "line": 7},
+                    ]
+                }
+            }
+        }
+        entries = parse_phpstan(json.dumps(data), Path("."))
+        assert len(entries) == 1
+        assert entries[0]["message"] == "Real error"
+
+    def test_skips_non_dict_file_values(self):
+        data = {"files": {"/app/src/Foo.php": "not a dict"}}
+        assert parse_phpstan(json.dumps(data), Path(".")) == []
+
+    def test_invalid_json(self):
+        with pytest.raises(ToolParserError):
+            parse_phpstan("not json", Path("."))
+
+    def test_non_dict_root(self):
+        assert parse_phpstan(json.dumps([1, 2, 3]), Path(".")) == []
+
+
 # ── make_tool_phase tests ─────────────────────────────────
 
 
@@ -362,6 +426,66 @@ class TestMakeToolPhase:
         assert failed_result.status == "error"
         assert failed_result.error_kind == "parser_error"
 
+    def test_run_tool_result_parses_stdout_ignoring_stderr_preamble(self, tmp_path):
+        """stdout JSON should parse successfully even when stderr has non-JSON diagnostics."""
+        valid_json = json.dumps([{"file": "a.php", "line": 1, "message": "err"}])
+        result_with_stderr_noise = subprocess.CompletedProcess(
+            args="fake",
+            returncode=1,
+            stdout=valid_json,
+            stderr="Note: Using configuration file /app/phpstan.neon.dist.\n",
+        )
+        result = run_tool_result(
+            "fake",
+            tmp_path,
+            parse_json,
+            run_subprocess=lambda *_a, **_k: result_with_stderr_noise,
+        )
+        assert result.status == "ok"
+        assert len(result.entries) == 1
+
+    def test_run_tool_result_error_preview_uses_combined_output(self, tmp_path):
+        """Error preview in tool_failed_unparsed_output message includes both stdout and stderr."""
+        result_bad = subprocess.CompletedProcess(
+            args="fake",
+            returncode=2,
+            stdout='{"not": "an array"}',
+            stderr="Note: some diagnostic from stderr\n",
+        )
+        result = run_tool_result(
+            "fake",
+            tmp_path,
+            parse_json,
+            run_subprocess=lambda *_a, **_k: result_bad,
+        )
+        assert result.status == "error"
+        assert result.error_kind == "tool_failed_unparsed_output"
+        assert result.message is not None
+        assert "not" in result.message  # from stdout
+        assert "diagnostic from stderr" in result.message  # from stderr
+
+    def test_resolve_command_argv_plain_command_does_not_shell_fallback(self):
+        argv = resolve_command_argv("nonexistent_tool_xyz_123 --version")
+        assert argv == ["nonexistent_tool_xyz_123", "--version"]
+
+    def test_resolve_command_argv_shell_meta_uses_platform_shell(self):
+        argv = resolve_command_argv("echo ok | cat")
+        if os.name == "nt":
+            assert argv == ["cmd.exe", "/d", "/s", "/c", "echo ok | cat"]
+        else:
+            assert argv == ["/bin/sh", "-lc", "echo ok | cat"]
+
+
+    def test_resolve_command_argv_windows_backslash_path_preserved(self):
+        with patch("desloppify.languages._framework.generic_parts.tool_runner.os.name", "nt"):
+            argv = resolve_command_argv(r"C:\Tools\tool.exe --flag")
+        assert argv == [r"C:\Tools\tool.exe", "--flag"]
+
+    def test_resolve_command_argv_windows_quoted_path_unquotes_executable(self):
+        with patch("desloppify.languages._framework.generic_parts.tool_runner.os.name", "nt"):
+            argv = resolve_command_argv('"C:\\Program Files\\Tool\\tool.exe" --flag')
+        assert argv == [r"C:\Program Files\Tool\tool.exe", "--flag"]
+
 
 class TestToolSpecNormalization:
     def test_missing_fix_cmd_normalizes_to_none(self):
@@ -378,7 +502,7 @@ class TestToolSpecNormalization:
 @pytest.mark.usefixtures("_cleanup_registry")
 class TestGenericLang:
     def test_registers_and_resolves(self):
-        from desloppify.languages._framework import registry_state
+        from desloppify.languages._framework.registry import state as registry_state
         from desloppify.languages._framework.base.types import LangConfig
 
         cfg = generic_lang(
@@ -394,7 +518,7 @@ class TestGenericLang:
 
     def test_get_lang_returns_instance(self):
         from desloppify.languages._framework.base.types import LangConfig
-        from desloppify.languages._framework.resolution import get_lang
+        from desloppify.languages._framework.registry.resolution import get_lang
 
         cfg = generic_lang(
             name="test_generic_lang_2",
@@ -417,6 +541,22 @@ class TestGenericLang:
             depth="minimal",
         )
         assert cfg.integration_depth == "minimal"
+
+    def test_generic_detect_command_accepts_argparse_namespace(self, tmp_path: Path):
+        seen: dict[str, object] = {}
+
+        def fake_run(cmd, **kwargs):
+            seen["cmd"] = cmd
+            seen["cwd"] = kwargs.get("cwd")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        detect = make_detect_fn("echo ok", parse_gnu, run_subprocess=fake_run)
+        large_payload = "x" * 10_000
+        result = detect(SimpleNamespace(path=str(tmp_path), config_repr=large_payload))
+
+        assert result == []
+        assert seen["cwd"] == str(tmp_path)
+        assert "Namespace" not in str(seen["cwd"])
 
     def test_rejects_missing_tool_fields(self):
         with pytest.raises(ValueError, match="tools\\[0\\]\\.cmd"):
@@ -488,13 +628,21 @@ class TestStubs:
 @pytest.mark.usefixtures("_cleanup_registry")
 class TestLangsCommand:
     def test_all_builtin_langs_discoverable(self):
-        """All 5 full plugins and generic plugins should be available."""
+        """All full plugins and generic plugins should be available."""
         from desloppify.languages import available_langs
 
         names = available_langs()
-        for full_lang in ["python", "typescript", "csharp", "dart", "gdscript"]:
+        for full_lang in [
+            "python",
+            "typescript",
+            "csharp",
+            "dart",
+            "gdscript",
+            "go",
+            "rust",
+        ]:
             assert full_lang in names, f"{full_lang} not found in {names}"
-        for generic_lang_name in ["go", "rust", "ruby"]:
+        for generic_lang_name in ["ruby", "java", "kotlin"]:
             assert generic_lang_name in names, f"{generic_lang_name} not found in {names}"
         assert len(names) > 10, f"Expected >10 languages, got {len(names)}: {names}"
 
@@ -537,6 +685,24 @@ class TestLangsCommand:
         )
         labels = _get_tool_labels(cfg)
         assert "(auto-fix)" not in labels
+
+
+class TestJavaPmdCommand:
+    def test_java_pmd_command_defaults_to_single_main_thread(self):
+        from desloppify.languages.java import PMD_COMMAND
+
+        assert "--threads 0" in PMD_COMMAND
+
+    def test_java_pmd_thread_arg_accepts_pmd_core_relative_values(self):
+        from desloppify.languages.java import _pmd_threads_arg
+
+        assert _pmd_threads_arg("2") == "--threads 2"
+        assert _pmd_threads_arg("0.5C") == "--threads 0.5C"
+
+    def test_java_pmd_thread_arg_falls_back_for_invalid_values(self):
+        from desloppify.languages.java import _pmd_threads_arg
+
+        assert _pmd_threads_arg("$(rm -rf /)") == "--threads 0"
 
 
 # ── Dynamic registration tests ──────────────────────────

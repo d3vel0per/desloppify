@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any, Literal, TypeAlias, TypedDict
 
+from desloppify.engine.plan_state import ActionStep
+
 QueueItemKind: TypeAlias = Literal[
     "issue",
     "cluster",
@@ -19,18 +21,26 @@ class PlanClusterRef(TypedDict, total=False):
     name: str
     description: str | None
     total_items: int
-    action_steps: list[dict[str, Any]]
+    action_steps: list[ActionStep]
 
 
-class WorkQueueItem(TypedDict, total=False):
-    """Unified queue item shape used across ranking/ordering/rendering."""
+class QueueItemBase(TypedDict):
+    """Required fields shared by all queue views."""
 
     id: str
-    detector: str
-    file: str
-    tier: int
-    confidence: str
+    kind: QueueItemKind
     summary: str
+
+
+class QueueItemCommon(QueueItemBase, total=False):
+    """Optional fields shared across multiple queue item variants."""
+
+    detector: str
+    work_item_kind: str
+    issue_kind: str
+    origin: str
+    file: str
+    confidence: str
     detail: dict[str, Any]
     status: str
     note: str | None
@@ -40,7 +50,6 @@ class WorkQueueItem(TypedDict, total=False):
     reopen_count: int
     suppressed: bool
     lang: str
-    kind: QueueItemKind
 
     # Ranking + policy metadata
     is_review: bool
@@ -50,6 +59,8 @@ class WorkQueueItem(TypedDict, total=False):
     estimated_impact: float
     primary_command: str
     action_type: str
+    execution_policy: str
+    execution_status: str
     explain: dict[str, Any]
 
     # Plan-order metadata
@@ -63,33 +74,7 @@ class WorkQueueItem(TypedDict, total=False):
     plan_skip_kind: str
     plan_skip_reason: str
 
-    # Cluster metadata
-    members: list["WorkQueueItem"]
-    member_count: int
-    cluster_name: str
-    cluster_auto: bool
-    cluster_optional: bool
-
-    # Workflow-stage metadata
-    stage_name: str
-    stage_index: int
-    blocked_by: list[str]
-    is_blocked: bool
-
-    # Subjective-workflow metadata
-    initial_review: bool
-    cli_keys: list[str]
-    dimension: str
-    dimension_name: str
-    strict: float
-    score: float
-    failing: int
-    timestamp: str
-    placeholder: bool
-    stale: bool
-
     # Optional passthrough keys observed in queue item payloads
-    action: str
     active_cluster: str | None
     auto: bool
     cluster: str
@@ -101,6 +86,7 @@ class WorkQueueItem(TypedDict, total=False):
     epic_triage_meta: dict[str, Any]
     fixers: list[str]
     issue_ids: list[str]
+    work_items: dict[str, Any]
     issues: dict[str, Any]
     lang_capabilities: dict[str, Any]
     name: str
@@ -115,24 +101,121 @@ class WorkQueueItem(TypedDict, total=False):
     triage_stages: dict[str, Any]
 
 
-# Semantic aliases for readability at call sites.
-IssueQueueItem: TypeAlias = WorkQueueItem
-SubjectiveDimensionItem: TypeAlias = WorkQueueItem
-WorkflowStageItem: TypeAlias = WorkQueueItem
-WorkflowActionItem: TypeAlias = WorkQueueItem
-ClusterQueueItem: TypeAlias = WorkQueueItem
+class WorkItemQueueItem(QueueItemCommon, total=False):
+    """Concrete queue item for one tracked work item."""
 
+    tier: int
+
+
+class ClusterQueueItem(QueueItemCommon, total=False):
+    """Collapsed plan/work queue cluster item."""
+
+    members: list["WorkQueueItem"]
+    member_count: int
+    cluster_name: str
+    cluster_auto: bool
+    cluster_optional: bool
+
+
+class WorkflowStageItem(QueueItemCommon, total=False):
+    """Workflow-stage item used by triage/import checkpoints."""
+
+    stage_name: str
+    stage_index: int
+    blocked_by: list[str]
+    is_blocked: bool
+
+
+class WorkflowActionItem(QueueItemCommon, total=False):
+    """Workflow action or synthetic helper item."""
+
+    action: str
+
+
+class SubjectiveDimensionItem(QueueItemCommon, total=False):
+    """Subjective-dimension queue item."""
+
+    initial_review: bool
+    cli_keys: list[str]
+    dimension: str
+    dimension_name: str
+    strict: float
+    score: float
+    failing: int
+    timestamp: str
+    placeholder: bool
+    stale: bool
+
+
+class SerializedClusterMember(TypedDict, total=False):
+    """Serialized cluster member payload used by next/backlog JSON output."""
+
+    id: str | None
+    kind: QueueItemKind
+    confidence: str | None
+    detector: str | None
+    file: str | None
+    summary: str | None
+    status: str | None
+    primary_command: str | None
+
+
+class SerializedQueueItem(TypedDict, total=False):
+    """Serialized queue item payload written to query/output surfaces."""
+
+    id: str | None
+    kind: QueueItemKind
+    confidence: str | None
+    detector: str | None
+    file: str | None
+    summary: str | None
+    detail: dict[str, Any]
+    status: str | None
+    primary_command: str | None
+    blocked_by: list[str]
+    is_blocked: bool
+    explain: dict[str, Any]
+    queue_position: int
+    plan_description: str
+    plan_note: str
+    plan_cluster: PlanClusterRef
+    plan_skipped: bool
+    plan_skip_kind: str
+    plan_skip_reason: str
+    action_type: str
+    member_count: int
+    members: list["SerializedClusterMember"]
+    cluster_name: str
+    cluster_auto: bool
+    members_truncated: bool
+    members_sample_limit: int
+    autofix_hint: str
+    execution_policy: str
+    action_steps: list[ActionStep]
+
+
+WorkQueueItem: TypeAlias = (
+    WorkItemQueueItem
+    | ClusterQueueItem
+    | WorkflowStageItem
+    | WorkflowActionItem
+    | SubjectiveDimensionItem
+)
 WorkQueueGroups: TypeAlias = dict[str, list[WorkQueueItem]]
 
 
 __all__ = [
     "ClusterQueueItem",
-    "IssueQueueItem",
     "PlanClusterRef",
+    "QueueItemBase",
+    "QueueItemCommon",
     "QueueItemKind",
+    "SerializedClusterMember",
+    "SerializedQueueItem",
     "SubjectiveDimensionItem",
     "WorkflowActionItem",
     "WorkflowStageItem",
     "WorkQueueGroups",
     "WorkQueueItem",
+    "WorkItemQueueItem",
 ]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 import shlex
 import subprocess  # nosec B404
@@ -14,8 +15,9 @@ from typing import Literal
 from desloppify.languages._framework.generic_parts.parsers import ToolParserError
 
 SubprocessRun = Callable[..., subprocess.CompletedProcess[str]]
+ToolParser = Callable[[str, Path], list[dict] | tuple[list[dict], dict]]
 
-_SHELL_META_CHARS = re.compile(r"[|&;<>()$`\\n]")
+_SHELL_META_CHARS = re.compile(r"[|&;<>()$`\n]")
 logger = logging.getLogger(__name__)
 
 
@@ -25,20 +27,30 @@ class ToolRunResult:
 
     entries: list[dict]
     status: Literal["ok", "empty", "error"]
+    meta: dict | None = None
     error_kind: str | None = None
     message: str | None = None
     returncode: int | None = None
 
 
+def _shell_argv(cmd: str) -> list[str]:
+    """Return a platform-appropriate shell argv for shell-meta commands."""
+    if os.name == "nt":
+        return ["cmd.exe", "/d", "/s", "/c", cmd]
+    return ["/bin/sh", "-lc", cmd]
+
+
 def resolve_command_argv(cmd: str) -> list[str]:
     """Return argv for subprocess.run without relying on shell=True."""
     if _SHELL_META_CHARS.search(cmd):
-        return ["/bin/sh", "-lc", cmd]
+        return _shell_argv(cmd)
     try:
-        argv = shlex.split(cmd, posix=True)
+        argv = shlex.split(cmd, posix=os.name != "nt")
     except ValueError:
-        return ["/bin/sh", "-lc", cmd]
-    return argv if argv else ["/bin/sh", "-lc", cmd]
+        return _shell_argv(cmd)
+    if os.name == "nt":
+        argv = [arg[1:-1] if len(arg) >= 2 and arg[0] == arg[-1] == '"' else arg for arg in argv]
+    return argv if argv else _shell_argv(cmd)
 
 
 def _output_preview(output: str, *, limit: int = 160) -> str:
@@ -52,7 +64,7 @@ def _output_preview(output: str, *, limit: int = 160) -> str:
 def run_tool_result(
     cmd: str,
     path: Path,
-    parser: Callable[[str, Path], list[dict]],
+    parser: ToolParser,
     *,
     run_subprocess: SubprocessRun | None = None,
 ) -> ToolRunResult:
@@ -81,8 +93,15 @@ def run_tool_result(
             error_kind="tool_timeout",
             message=str(exc),
         )
-    output = (result.stdout or "") + (result.stderr or "")
-    if not output.strip():
+    stdout = result.stdout or ""
+    stderr = result.stderr or ""
+    # Parse stdout when it has content (structured JSON tools always write
+    # there).  Fall back to combined stdout+stderr only when stdout is empty,
+    # so that tools which emit diagnostics to stderr don't corrupt the JSON
+    # parse input while still being treated as "no output" when truly silent.
+    parse_input = stdout if stdout.strip() else (stdout + stderr)
+    combined = stdout + stderr
+    if not combined.strip():
         if result.returncode not in (0, None):
             return ToolRunResult(
                 entries=[],
@@ -97,7 +116,7 @@ def run_tool_result(
             returncode=result.returncode,
         )
     try:
-        parsed = parser(output, path)
+        parsed = parser(parse_input, path)
     except ToolParserError as exc:
         logger.debug("Parser decode error for tool output: %s", exc)
         return ToolRunResult(
@@ -116,7 +135,25 @@ def run_tool_result(
             message=str(exc),
             returncode=result.returncode,
         )
-    if not isinstance(parsed, list):
+    meta: dict | None = None
+    parsed_entries = parsed
+    if isinstance(parsed, tuple):
+        if (
+            len(parsed) != 2
+            or not isinstance(parsed[0], list)
+            or not isinstance(parsed[1], dict)
+        ):
+            return ToolRunResult(
+                entries=[],
+                status="error",
+                error_kind="parser_shape_error",
+                message="parser returned invalid (entries, meta) tuple",
+                returncode=result.returncode,
+            )
+        parsed_entries = parsed[0]
+        meta = dict(parsed[1])
+
+    if not isinstance(parsed_entries, list):
         return ToolRunResult(
             entries=[],
             status="error",
@@ -124,9 +161,9 @@ def run_tool_result(
             message="parser returned non-list output",
             returncode=result.returncode,
         )
-    if not parsed:
+    if not parsed_entries:
         if result.returncode not in (0, None):
-            preview = _output_preview(output)
+            preview = _output_preview(combined)
             return ToolRunResult(
                 entries=[],
                 status="error",
@@ -140,11 +177,13 @@ def run_tool_result(
         return ToolRunResult(
             entries=[],
             status="empty",
+            meta=meta,
             returncode=result.returncode,
         )
     return ToolRunResult(
-        entries=parsed,
+        entries=parsed_entries,
         status="ok",
+        meta=meta,
         returncode=result.returncode,
     )
 

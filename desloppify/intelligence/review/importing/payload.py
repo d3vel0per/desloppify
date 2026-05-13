@@ -22,6 +22,7 @@ class ReviewImportEnvelope:
     assessments: dict[str, Any] | None
     reviewed_files: list[str]
     dimension_judgment: dict[str, dict[str, Any]] | None = None
+    context_updates: dict[str, dict[str, Any]] | None = None
 
 
 def normalize_legacy_findings_alias(
@@ -78,15 +79,9 @@ def parse_review_import_payload(
     if not isinstance(data, dict):
         raise ValueError(f"{mode_name} review import payload must be a JSON object")
 
-    missing_issues_error = f"{mode_name} review import payload must contain 'issues'"
-    key_error = normalize_legacy_findings_alias(
-        data,
-        missing_issues_error=missing_issues_error,
-    )
-    if key_error is not None:
-        raise ValueError(key_error)
-
     issues_list = data.get("issues")
+    if issues_list is None:
+        raise ValueError(f"{mode_name} review import payload must contain 'issues'")
     if not isinstance(issues_list, list):
         raise ValueError(f"{mode_name} review import payload 'issues' must be a list")
     for idx, entry in enumerate(issues_list):
@@ -105,11 +100,17 @@ def parse_review_import_payload(
         raw_judgment if isinstance(raw_judgment, dict) else None
     )
 
+    raw_context_updates = data.get("context_updates")
+    context_updates = (
+        raw_context_updates if isinstance(raw_context_updates, dict) else None
+    )
+
     return ReviewImportEnvelope(
         issues=issues_list,
         assessments=assessments,
         reviewed_files=extract_reviewed_files(data),
         dimension_judgment=dimension_judgment,
+        context_updates=context_updates,
     )
 
 

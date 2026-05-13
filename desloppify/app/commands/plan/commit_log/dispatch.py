@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import sys
 
-from desloppify import state as state_mod
 from desloppify.engine.plan_state import (
     commit_tracking_summary,
     filter_issue_ids_by_pattern,
@@ -19,6 +18,7 @@ from desloppify.engine.plan_ops import append_log_entry
 from desloppify.base.config import load_config
 from desloppify.base.git_context import detect_git_context, update_pr_body
 from desloppify.base.output.terminal import colorize
+from desloppify.state_io import load_state
 
 
 def _cmd_commit_log_status(plan: dict) -> None:
@@ -57,7 +57,7 @@ def _cmd_commit_log_status(plan: dict) -> None:
         print(colorize("\n  No commit tracking data yet.", "dim"))
         print(
             colorize(
-                "  Resolve issues with `desloppify resolve` or `desloppify plan resolve` to start.",
+                "  Resolve issues with `desloppify plan resolve` to start.",
                 "dim",
             )
         )
@@ -110,7 +110,7 @@ def _maybe_update_pr_body(plan: dict) -> None:
     if not pr_number:
         return
     try:
-        state = state_mod.load_state()
+        state = load_state()
         body = generate_pr_body(plan, state)
         ok = update_pr_body(pr_number, body)
         if ok:
@@ -207,7 +207,7 @@ def _cmd_commit_log_history(args: argparse.Namespace, plan: dict) -> None:
 def _cmd_commit_log_pr(plan: dict) -> None:
     """Print PR body markdown to stdout (dry run)."""
     try:
-        state = state_mod.load_state()
+        state = load_state()
     except (OSError, ValueError, KeyError, TypeError):
         state = {"issues": {}}
 

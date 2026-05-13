@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from collections import defaultdict
 
-from desloppify.app.commands.helpers.display import short_issue_id
+from desloppify.app.commands.helpers.issue_id_display import short_issue_id
+from desloppify.engine._plan.constants import is_synthetic_id
+from desloppify.engine.plan_triage import TriageSnapshot
 from desloppify.engine.plan_triage import (
     TRIAGE_CMD_CLUSTER_ADD,
     TRIAGE_CMD_CLUSTER_CREATE,
@@ -18,12 +20,14 @@ from desloppify.engine.plan_triage import (
     TRIAGE_CMD_REFLECT,
     TRIAGE_CMD_RUN_STAGES_CLAUDE,
     TRIAGE_CMD_RUN_STAGES_CODEX,
+    TRIAGE_CMD_RUN_STAGES_ROVODEV,
     triage_runner_commands,
+    TRIAGE_CMD_STRATEGIZE,
 )
 from desloppify.base.output.terminal import colorize
 
 from .primitives import print_stage_progress
-from ..helpers import (
+from ..review_coverage import (
     cluster_issue_ids,
     find_cluster_for,
     manual_clusters_with_issues,
@@ -46,24 +50,36 @@ def _print_runner_paths(
         print(colorize(f"  Manual fallback: {manual_fallback}", "dim"))
 
 
-def print_dashboard_header(si: object, stages: dict, meta: dict, plan: dict) -> None:
+def print_dashboard_header(
+    si: object,
+    stages: dict,
+    meta: dict,
+    plan: dict,
+    *,
+    snapshot: TriageSnapshot | None = None,
+) -> None:
     """Print the header section: title, open issues count, stage progress, overall status."""
+    review_issues = getattr(si, "review_issues", getattr(si, "open_issues", {}))
     print(colorize("  Cluster triage", "bold"))
     print(colorize("  " + "─" * 60, "dim"))
-    print(f"  Open review issues: {len(si.open_issues)}")
+    print(f"  Open review issues: {len(review_issues)}")
     print(colorize("  Goal: identify contradictions, resolve them, then group the coherent", "cyan"))
     print(colorize("  remainder into clusters by root cause with action steps and priorities.", "cyan"))
-    print(colorize("  Preferred: staged runner workflow (Codex or Claude).", "cyan"))
-    print(colorize(f"    Codex:  {TRIAGE_CMD_RUN_STAGES_CODEX}", "dim"))
-    print(colorize(f"    Claude: {TRIAGE_CMD_RUN_STAGES_CLAUDE}", "dim"))
+    print(colorize("  Preferred: staged runner workflow (Codex, Claude, or Rovo Dev).", "cyan"))
+    print(colorize(f"    Codex:    {TRIAGE_CMD_RUN_STAGES_CODEX}", "dim"))
+    print(colorize(f"    Claude:   {TRIAGE_CMD_RUN_STAGES_CLAUDE}", "dim"))
+    print(colorize(f"    Rovo Dev: {TRIAGE_CMD_RUN_STAGES_ROVODEV}", "dim"))
     print(colorize("  Manual stage commands below are fallback/debug paths.", "dim"))
-    existing_clusters = getattr(si, "existing_clusters", getattr(si, "existing_epics", {}))
+    existing_clusters = si.existing_clusters
     if existing_clusters:
         print(f"  Existing clusters: {len(existing_clusters)}")
-    if si.new_since_last:
-        print(colorize(f"  New since last triage: {len(si.new_since_last)}", "yellow"))
-        for fid in sorted(si.new_since_last):
-            issue = si.open_issues.get(fid, {})
+    new_since_last = (
+        set(snapshot.new_since_triage_ids) if snapshot is not None else set(si.new_since_last)
+    )
+    if new_since_last:
+        print(colorize(f"  New since last triage: {len(new_since_last)}", "yellow"))
+        for fid in sorted(new_since_last):
+            issue = review_issues.get(fid, {})
             dim = ""
             detail = issue.get("detail")
             if isinstance(detail, dict):
@@ -103,28 +119,42 @@ def _print_retriage_guidance(si: object, meta: dict) -> None:
         print('    desloppify plan triage --confirm-existing --note "..." --strategy "same" --confirmed "I have reviewed..."')
         print()
         print(colorize("  To re-prioritize and restructure:", "cyan"))
-        print(f"    Codex:  {TRIAGE_CMD_RUN_STAGES_CODEX}")
-        print(f"    Claude: {TRIAGE_CMD_RUN_STAGES_CLAUDE}")
-        print(colorize(f"    Manual fallback: {TRIAGE_CMD_OBSERVE}", "dim"))
+        print(f"    Codex:    {TRIAGE_CMD_RUN_STAGES_CODEX}")
+        print(f"    Claude:   {TRIAGE_CMD_RUN_STAGES_CLAUDE}")
+        print(f"    Rovo Dev: {TRIAGE_CMD_RUN_STAGES_ROVODEV}")
+        print(colorize(f"    Manual fallback: {TRIAGE_CMD_STRATEGIZE}", "dim"))
     else:
         _print_runner_paths(
-            only_stages="observe",
-            manual_fallback=TRIAGE_CMD_OBSERVE,
+            only_stages="strategize",
+            manual_fallback=TRIAGE_CMD_STRATEGIZE,
             intro="  Next step:",
         )
-        print(colorize("    (themes, root causes, contradictions between issues — NOT a list of IDs)", "dim"))
+        print(colorize("    (cross-cycle history, rework loops, score churn, and strategic constraints)", "dim"))
 
 
-def _print_in_progress_guidance(stages: dict, meta: dict, plan: dict) -> None:
+def _print_in_progress_guidance(
+    stages: dict,
+    meta: dict,
+    plan: dict,
+    *,
+    snapshot: TriageSnapshot,
+) -> None:
     """Triage stages are active — guide through the stage chain."""
-    if "reflect" not in stages:
+    current_stage = snapshot.progress.current_stage
+    if current_stage is None and snapshot.progress.blocked_reason:
+        print(colorize(f"  {snapshot.progress.blocked_reason}", "yellow"))
+        if snapshot.progress.next_command:
+            print(colorize(f"    {snapshot.progress.next_command}", "dim"))
+        return
+
+    if "reflect" not in stages or current_stage == "reflect":
         _print_runner_paths(
             only_stages="reflect",
             manual_fallback=TRIAGE_CMD_REFLECT,
             intro="  Next step: use the completed work and patterns below to write your reflect report.",
         )
         print(colorize("    (Contradictions, recurring patterns, which direction to take, what to defer)", "dim"))
-    elif "organize" not in stages:
+    elif "organize" not in stages or current_stage == "organize":
         gaps = unenriched_clusters(plan)
         manual = manual_clusters_with_issues(plan)
 
@@ -158,7 +188,7 @@ def _print_in_progress_guidance(stages: dict, meta: dict, plan: dict) -> None:
             print(colorize("  Or fast-track by reusing the current enriched cluster plan:", "dim"))
             print(colorize("    (This confirms the existing manual clusters; it does not materialize a new reflect blueprint.)", "dim"))
             print(f"    {TRIAGE_CMD_CONFIRM_EXISTING}")
-    elif "enrich" not in stages:
+    elif "enrich" not in stages or current_stage == "enrich":
         shallow = unenriched_clusters(plan)
         if shallow:
             print(colorize("  Next step: enrich steps with detail and issue_refs.", "yellow"))
@@ -180,7 +210,14 @@ def _print_in_progress_guidance(stages: dict, meta: dict, plan: dict) -> None:
         print(colorize('    (use --strategy "same" to keep existing strategy)', "dim"))
 
 
-def print_action_guidance(stages: dict, meta: dict, si: object, plan: dict) -> None:
+def print_action_guidance(
+    stages: dict,
+    meta: dict,
+    si: object,
+    plan: dict,
+    *,
+    snapshot: TriageSnapshot,
+) -> None:
     """Print the 'What to do' action guidance section based on current stage.
 
     Three states, matching the engine's canonical triage lifecycle:
@@ -189,20 +226,38 @@ def print_action_guidance(stages: dict, meta: dict, si: object, plan: dict) -> N
       3. In progress — observe done, working through remaining stages
     """
     print()
-    triage_has_run = bool(meta.get("triaged_ids"))
-    has_new_issues = bool(si.new_since_last)
+    triage_has_run = snapshot.triage_has_run
+    has_new_issues = snapshot.is_triage_stale
 
-    if "observe" not in stages:
+    later_stage_present = any(
+        name in stages for name in ("observe", "reflect", "organize", "enrich", "sense-check", "commit")
+    )
+    if "strategize" not in stages and not later_stage_present:
         if triage_has_run and not has_new_issues:
             _print_completed_guidance(si)
         else:
             _print_retriage_guidance(si, meta)
+    elif "observe" not in stages:
+        _print_runner_paths(
+            only_stages="observe",
+            manual_fallback=TRIAGE_CMD_OBSERVE,
+            intro="  Next step:",
+        )
+        print(colorize("    (themes, root causes, contradictions between issues — NOT a list of IDs)", "dim"))
     else:
-        _print_in_progress_guidance(stages, meta, plan)
+        _print_in_progress_guidance(stages, meta, plan, snapshot=snapshot)
 
 
 def print_prior_stage_reports(stages: dict) -> None:
     """Print prior stage reports (observe/reflect) as context for current action."""
+    if "strategize" in stages:
+        strat_report = stages["strategize"].get("report", "")
+        if strat_report:
+            print(colorize("\n  Strategist briefing:", "dim"))
+            for line in strat_report.strip().splitlines()[:6]:
+                print(colorize(f"    {line}", "dim"))
+            if len(strat_report.strip().splitlines()) > 6:
+                print(colorize("    ...", "dim"))
     if "observe" in stages:
         obs_report = stages["observe"].get("report", "")
         if obs_report:
@@ -257,7 +312,7 @@ def show_plan_summary(plan: dict, state: dict) -> None:
         for name, cluster in clusters.items()
         if cluster_issue_ids(cluster) and not cluster.get("auto")
     }
-    issues = state.get("issues", {})
+    issues = (state.get("work_items") or state.get("issues", {}))
 
     if active:
         print(colorize(f"\n  Clusters ({len(active)}):", "bold"))
@@ -270,7 +325,7 @@ def show_plan_summary(plan: dict, state: dict) -> None:
     queue_order = [
         fid
         for fid in plan.get("queue_order", [])
-        if not fid.startswith("triage::") and not fid.startswith("workflow::")
+        if not is_synthetic_id(fid)
     ]
     if queue_order:
         show = min(15, len(queue_order))

@@ -9,7 +9,8 @@ import argparse
 import json
 import logging
 import re
-import subprocess
+import shutil
+import subprocess  # nosec B404
 import sys
 from collections import defaultdict
 from pathlib import Path
@@ -34,10 +35,47 @@ TS6192_RE = re.compile(
     r"^(.+)\((\d+),(\d+)\): error TS6192: All imports in import declaration are unused\."
 )
 logger = logging.getLogger(__name__)
+_proc_runtime = subprocess
 
 # Compatibility aliases for external callers/tests that imported private names.
 _detect_unused_fallback = detect_unused_fallback
 _should_use_deno_fallback = should_use_deno_fallback
+
+
+def _run_tsc_unused_check(
+    project_root: Path,
+    tsconfig_path: Path,
+) -> subprocess.CompletedProcess[str]:
+    """Run the unused-symbol check for one project root.
+
+    Prefers `npx tsc` (project-local), then `node_modules/.bin/tsc`, then `tsc`.
+    """
+    npx_path = shutil.which("npx")
+    if npx_path:
+        cmd = [npx_path, "tsc"]
+    else:
+        local_tsc = project_root / "node_modules" / ".bin" / "tsc"
+        if local_tsc.is_file():
+            cmd = [str(local_tsc)]
+        else:
+            tsc_path = shutil.which("tsc")
+            if tsc_path:
+                cmd = [tsc_path]
+            else:
+                raise OSError("TypeScript compiler not found (npx/tsc)")
+
+    return _proc_runtime.run(  # nosec B603
+        [
+            *cmd,
+            "--project",
+            str(tsconfig_path),
+            "--noEmit",
+        ],
+        capture_output=True,
+        text=True,
+        cwd=project_root,
+        timeout=120,
+    )
 
 
 def detect_unused(path: Path, category: str = "all") -> tuple[list[dict], int]:
@@ -57,20 +95,8 @@ def detect_unused(path: Path, category: str = "all") -> tuple[list[dict], int]:
     try:
         safe_write_text(tmp_path, json.dumps(tmp_tsconfig, indent=2))
         try:
-            result = subprocess.run(
-                [
-                    "npx",
-                    "tsc",
-                    "--project",
-                    str(tmp_path),
-                    "--noEmit",
-                ],
-                capture_output=True,
-                text=True,
-                cwd=get_project_root(),
-                timeout=120,
-            )
-        except (subprocess.SubprocessError, OSError) as exc:
+            result = _run_tsc_unused_check(get_project_root(), tmp_path)
+        except (_proc_runtime.SubprocessError, OSError) as exc:
             logger.debug("Falling back to source-based unused detection: %s", exc)
             return _detect_unused_fallback(path, category)
     finally:

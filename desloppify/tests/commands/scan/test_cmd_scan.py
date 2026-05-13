@@ -7,7 +7,6 @@ import pytest
 import desloppify.app.commands.scan.artifacts as scan_artifacts_mod
 import desloppify.app.commands.scan.cmd as scan_cmd_mod
 import desloppify.app.commands.scan.preflight as scan_preflight_mod
-import desloppify.intelligence.narrative.core as narrative_mod
 import desloppify.languages as lang_mod
 from desloppify.app.commands.scan.helpers import (
     audit_excluded_dirs,
@@ -23,12 +22,9 @@ from desloppify.app.commands.scan.reporting.summary import (
 from desloppify.app.commands.scan.cmd import (
     cmd_scan,
     show_diff_summary,
-    show_dimension_deltas,
-    show_post_scan_analysis,
     show_score_delta,
 )
 from desloppify.base.exception_sets import CommandError
-from desloppify.engine._scoring.policy.core import DIMENSIONS
 
 # ---------------------------------------------------------------------------
 # Module-level sanity
@@ -141,6 +137,23 @@ class TestCmdScanExecution:
 
         assert captured["query"] == {"command": "scan", "ok": True}
         assert captured["llm_summary_called"] is True
+
+    def test_cmd_scan_by_language_runs_each_detected_language(self, monkeypatch):
+        calls: list[str] = []
+
+        monkeypatch.setattr(scan_cmd_mod, "detect_present_languages", lambda _path: ["python", "rust"])
+
+        def _single_scan(args):
+            calls.append(args.lang)
+
+        monkeypatch.setattr(scan_cmd_mod, "_cmd_scan_by_language", scan_cmd_mod._cmd_scan_by_language)
+        monkeypatch.setattr(scan_cmd_mod, "cmd_scan", _single_scan)
+
+        scan_cmd_mod._cmd_scan_by_language(
+            SimpleNamespace(path=".", by_language=True, lang=None, state="custom.json")
+        )
+
+        assert calls == ["python", "rust"]
 
     def test_cmd_scan_prints_coverage_preflight_warning(self, monkeypatch, capsys):
         monkeypatch.setattr(scan_preflight_mod, "scan_queue_preflight", lambda _: None)
@@ -531,6 +544,23 @@ class TestCollectCodebaseMetrics:
         assert result["total_loc"] == 6  # 2 + 1 + 3
         assert result["total_directories"] == 2  # tmp_path and sub
 
+    def test_uses_precomputed_file_list_when_provided(self, tmp_path):
+        file_path = tmp_path / "a.py"
+        file_path.write_text("line1\nline2\n")
+
+        class FakeLang:
+            def file_finder(self, _path):
+                raise AssertionError("file_finder should not run when files are provided")
+
+        result = collect_codebase_metrics(
+            FakeLang(),
+            tmp_path,
+            files=[str(file_path)],
+        )
+        assert result is not None
+        assert result["total_files"] == 1
+        assert result["total_loc"] == 2
+
 
 # ---------------------------------------------------------------------------
 # warn_explicit_lang_with_no_files
@@ -554,7 +584,7 @@ class TestWarnExplicitLangWithNoFiles:
         )
         out = capsys.readouterr().out
         assert "No typescript source files found" in out
-        assert "--lang python" in out
+        assert "Omit `--lang` to auto-detect." in out
 
     def test_no_warning_when_not_explicit(self, capsys, tmp_path):
         class FakeArgs:
@@ -584,5 +614,3 @@ class TestWarnExplicitLangWithNoFiles:
 # ---------------------------------------------------------------------------
 # show_post_scan_analysis
 # ---------------------------------------------------------------------------
-
-

@@ -11,6 +11,7 @@ from desloppify.base.scoring_constants import (
     CONFIDENCE_WEIGHTS,
     HOLISTIC_MULTIPLIER,
 )
+from desloppify.engine._state.issue_semantics import is_scoring_excluded_detector
 from desloppify.engine.policy.zones import EXCLUDED_ZONE_VALUES
 
 ScoreMode = Literal["lenient", "strict", "verified_strict"]
@@ -38,35 +39,36 @@ class DetectorScoringPolicy:
 SECURITY_EXCLUDED_ZONES = frozenset({"test", "config", "generated", "vendor"})
 _DEFAULT_EXCLUDED_ZONES = frozenset(EXCLUDED_ZONE_VALUES)
 
-# Non-objective detectors are tracked in state/queue but excluded from
-# mechanical dimension scoring.
-_NON_OBJECTIVE_DETECTORS = frozenset(
-    {
-        "concerns",
-        "review",
-        "subjective_review",
-        "uncalled_functions",
-        "unused_enums",
-        "signature",
-        "stale_wontfix",
-    }
-)
-
 # Keep policy details that are independent of tier/dimension wiring.
 _FILE_BASED_POLICY_DETECTORS = frozenset(
-    {"smells", "dict_keys", "test_coverage", "security", "concerns", "review"}
+    {
+        "smells",
+        "dict_keys",
+        "test_coverage",
+        "security",
+        "concerns",
+        "review",
+        "nextjs",
+        "next_lint",
+    }
 )
 _LOC_WEIGHT_POLICY_DETECTORS = frozenset({"test_coverage"})
 _EXCLUDED_ZONE_OVERRIDES: dict[str, frozenset[str]] = {
     "security": SECURITY_EXCLUDED_ZONES,
 }
 
+# Legacy test/import surface for code that still expects subjective detectors
+# to be grouped in scoring core.
+_NON_OBJECTIVE_DETECTORS = frozenset(
+    {"review", "concerns", "subjective_review", "subjective_assessment"}
+)
+
 
 def _build_builtin_detector_scoring_policies() -> dict[str, DetectorScoringPolicy]:
     """Build baseline scoring policies from DetectorMeta plus policy overrides."""
     policies: dict[str, DetectorScoringPolicy] = {}
     for detector, meta in DETECTORS.items():
-        if detector in _NON_OBJECTIVE_DETECTORS:
+        if is_scoring_excluded_detector(detector):
             dimension: str | None = None
             tier: int | None = None
         else:
@@ -190,9 +192,9 @@ SUBJECTIVE_DIMENSION_WEIGHTS: dict[str, float] = {
 SUBJECTIVE_CHECKS = 10
 
 FAILURE_STATUSES_BY_MODE: dict[ScoreMode, frozenset[str]] = {
-    "lenient": frozenset({"open"}),
-    "strict": frozenset({"open", "wontfix", "auto_resolved"}),
-    "verified_strict": frozenset({"open", "wontfix", "fixed", "false_positive"}),
+    "lenient": frozenset({"open", "deferred", "triaged_out"}),
+    "strict": frozenset({"open", "wontfix", "auto_resolved", "deferred", "triaged_out"}),
+    "verified_strict": frozenset({"open", "wontfix", "fixed", "false_positive", "deferred", "triaged_out"}),
 }
 
 # Tolerance for treating a subjective score as "on target" in integrity checks.

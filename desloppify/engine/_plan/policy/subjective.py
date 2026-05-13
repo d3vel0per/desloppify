@@ -12,11 +12,14 @@ from dataclasses import dataclass
 from desloppify.base.config import DEFAULT_TARGET_STRICT_SCORE
 from desloppify.base.enums import Status
 from desloppify.base.registry import DETECTORS
+from desloppify.engine._plan.schema import executable_objective_ids as _executable_objective_ids
 from desloppify.engine._state.filtering import issue_in_scan_scope
+from desloppify.engine._state.issue_semantics import counts_toward_objective_backlog
 from desloppify.engine._state.schema import StateModel
 from desloppify.engine.planning.helpers import CONFIDENCE_ORDER
 
-# Detectors whose issues are NOT objective mechanical work.
+# Legacy export for modules that still need detector-name display behavior.
+# Objective/non-objective semantics should flow through issue_kind helpers.
 NON_OBJECTIVE_DETECTORS: frozenset[str] = frozenset({
     "review", "concerns", "subjective_review", "subjective_assessment",
 })
@@ -26,8 +29,8 @@ NON_OBJECTIVE_DETECTORS: frozenset[str] = frozenset({
 class SubjectiveVisibility:
     """Immutable snapshot of the subjective-vs-objective balance."""
 
-    has_objective_backlog: bool  # any open non-subjective issues?
-    objective_count: int  # how many
+    has_objective_backlog: bool  # any planned open non-subjective issues?
+    objective_count: int  # how many (planned only, post-triage)
     unscored_ids: frozenset[str]  # subjective::* IDs needing initial review
     stale_ids: frozenset[str]  # subjective::* IDs needing re-review
     under_target_ids: frozenset[str]  # below target, not stale/unscored
@@ -105,7 +108,7 @@ def compute_subjective_visibility(
         else scan_path
     )
 
-    issues = state.get("issues", {})
+    issues = (state.get("work_items") or state.get("issues", {}))
     skipped_ids = set((plan or {}).get("skipped", {}).keys())
 
     # Count open, non-suppressed, objective issues.
@@ -113,16 +116,20 @@ def compute_subjective_visibility(
     # excluded — they still affect scores but are not actionable queue items.
     # Issues outside scan_path and plan-skipped issues are also excluded
     # so the policy matches what the user actually sees in the queue.
-    objective_count = sum(
-        1
+    objective_issue_ids = [
+        issue_id
         for issue_id, issue in issues.items()
         if issue.get("status") == Status.OPEN
-        and issue.get("detector") not in NON_OBJECTIVE_DETECTORS
+        and counts_toward_objective_backlog(issue)
         and not issue.get("suppressed")
         and not _is_evidence_only(issue)
         and issue_in_scan_scope(str(issue.get("file", "")), resolved_scan_path)
         and issue_id not in skipped_ids
-    )
+    ]
+
+    # Only explicitly queued objectives count — backlog items don't block
+    # subjective reruns.
+    objective_count = len(_executable_objective_ids(set(objective_issue_ids), plan))
 
     unscored = current_unscored_ids(state)
     stale = current_stale_ids(state)

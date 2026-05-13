@@ -7,22 +7,28 @@ import argparse
 from desloppify.base.output.terminal import colorize
 from desloppify.base.output.user_message import print_user_message
 
-from ..helpers import has_triage_in_queue, inject_triage_stages, print_cascade_clear_feedback
+from ..stage_queue import (
+    cascade_clear_dispositions,
+    has_triage_in_queue,
+    inject_triage_stages,
+    print_cascade_clear_feedback,
+)
 from ..lifecycle import TriageLifecycleDeps, ensure_triage_started
+from ..observe_batches import observe_dimension_breakdown
 from ..services import TriageServices, default_triage_services
 from .flow_helpers import validate_stage_report_length
 from .records import record_observe_stage, resolve_reusable_report
 from .rendering import _print_observe_report_requirement
 
 
-def _cmd_stage_observe(
+def cmd_stage_observe(
     args: argparse.Namespace,
     *,
     services: TriageServices | None = None,
     has_triage_in_queue_fn=has_triage_in_queue,
     inject_triage_stages_fn=inject_triage_stages,
 ) -> None:
-    """Record the OBSERVE stage: agent analyses themes and root causes."""
+    """Record the OBSERVE stage: verify each queued issue against the code."""
     report: str | None = getattr(args, "report", None)
     attestation: str | None = getattr(args, "attestation", None)
 
@@ -37,7 +43,7 @@ def _cmd_stage_observe(
             services=resolved_services,
             state=state,
             attestation=attestation,
-            start_message="  Planning mode auto-started (6 stages queued).",
+            start_message="  Planning mode auto-started (7 stages queued).",
             deps=TriageLifecycleDeps(
                 has_triage_in_queue=has_triage_in_queue_fn,
                 inject_triage_stages=inject_triage_stages_fn,
@@ -50,13 +56,19 @@ def _cmd_stage_observe(
     stages = meta.setdefault("triage_stages", {})
     existing_stage = stages.get("observe")
 
+    if "strategize" not in stages:
+        print(colorize("  Cannot observe: strategize stage not complete.", "red"))
+        print(colorize('  Run: desloppify plan triage --stage strategize --report "{...}"', "dim"))
+        return
+
     report, is_reuse = resolve_reusable_report(report, existing_stage)
     if not report:
         _print_observe_report_requirement()
         return
 
     si = resolved_services.collect_triage_input(plan, state)
-    issue_count = len(si.open_issues)
+    review_issues = getattr(si, "review_issues", getattr(si, "open_issues", {}))
+    issue_count = len(review_issues)
     if issue_count == 0:
         cleared = record_observe_stage(
             stages,
@@ -65,6 +77,8 @@ def _cmd_stage_observe(
             cited_ids=[],
             existing_stage=existing_stage,
             is_reuse=is_reuse,
+            dimension_names=[],
+            dimension_counts={},
         )
         resolved_services.save_plan(plan)
         print(colorize("  Observe stage recorded (no issues to analyse).", "green"))
@@ -74,22 +88,29 @@ def _cmd_stage_observe(
                 print_cascade_clear_feedback(cleared, stages)
         return
 
+    by_dim, dim_names = observe_dimension_breakdown(si)
     if not validate_stage_report_length(
         report=report,
         issue_count=issue_count,
-        guidance="  Describe themes, root causes, contradictions, and how issues relate.",
+        guidance=(
+            "  Verify each issue with code evidence, record the verdicts you reached,"
+            " and cite the files you read."
+        ),
     ):
         return
 
     from .evidence_parsing import (
         format_evidence_failures,
+        parse_cluster_verdicts,
         parse_observe_evidence,
+        resolve_short_hash_to_full_id,
         validate_observe_evidence,
     )
 
-    valid_ids = set(si.open_issues.keys())
+    valid_ids = set(review_issues.keys())
     cited = resolved_services.extract_issue_citations(report, valid_ids)
     evidence = parse_observe_evidence(report, valid_ids)
+    cluster_verdicts = parse_cluster_verdicts(report)
     evidence_failures = validate_observe_evidence(evidence, issue_count)
     blocking = [failure for failure in evidence_failures if failure.blocking]
     advisory = [failure for failure in evidence_failures if not failure.blocking]
@@ -109,6 +130,40 @@ def _cmd_stage_observe(
         }
         for entry in evidence.entries
     ]
+
+    # On fresh observe run, cascade-clear dispositions and undo auto-skips
+    if not is_reuse:
+        from ..confirmations.basic import _undo_observe_auto_skips
+
+        _undo_observe_auto_skips(plan, meta)
+        cascade_clear_dispositions(meta, "observe")
+
+    # Populate issue_dispositions from assessments using collision-aware resolution
+    dispositions: dict[str, dict] = {}
+    for entry in evidence.entries:
+        full_id = resolve_short_hash_to_full_id(entry.issue_hash, valid_ids)
+        if full_id:
+            dispositions[full_id] = {
+                "verdict": entry.verdict,
+                "verdict_reasoning": entry.verdict_reasoning,
+                "files_read": entry.files_read,
+                "recommendation": entry.recommendation,
+            }
+    meta["issue_dispositions"] = dispositions
+
+    # Store cluster-level verdicts from auto-cluster sampling
+    if cluster_verdicts:
+        meta["cluster_verdicts"] = [
+            {
+                "cluster": v.cluster_name,
+                "verdict": v.verdict,
+                "sample_count": v.sample_count,
+                "false_positive_rate": v.false_positive_rate,
+                "recommendation": v.recommendation,
+            }
+            for v in cluster_verdicts
+        ]
+
     cleared = record_observe_stage(
         stages,
         report=report,
@@ -117,6 +172,8 @@ def _cmd_stage_observe(
         existing_stage=existing_stage,
         is_reuse=is_reuse,
         assessments=assessments,
+        dimension_names=dim_names,
+        dimension_counts=by_dim,
     )
     resolved_services.save_plan(plan)
     resolved_services.append_log_entry(
@@ -141,18 +198,11 @@ def _cmd_stage_observe(
         " verify every issue with code reads? Check: are there"
         " specific file/line citations in the report, or just"
         " restated issue titles? Each issue needs a verdict:"
-        " genuine / false positive / exaggerated. Don't confirm"
+        " genuine / false positive / exaggerated / not-worth-it. Don't confirm"
         " until the analysis is backed by actual code evidence."
     )
 
-
-def cmd_stage_observe(
-    args: argparse.Namespace,
-    *,
-    services: TriageServices | None = None,
-) -> None:
-    """Public entrypoint for observe stage recording."""
-    _cmd_stage_observe(args, services=services)
+_cmd_stage_observe = cmd_stage_observe
 
 
 __all__ = ["_cmd_stage_observe", "cmd_stage_observe"]

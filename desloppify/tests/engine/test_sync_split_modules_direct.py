@@ -6,7 +6,10 @@ from types import SimpleNamespace
 
 import desloppify.engine._plan.auto_cluster_sync_issue as auto_cluster_sync_mod
 import desloppify.engine._plan.constants as plan_constants_mod
-import desloppify.engine._plan.reconcile_review_import as reconcile_import_mod
+import desloppify.engine._plan.refresh_lifecycle as refresh_lifecycle_mod
+import desloppify.engine._plan.sync as sync_pkg_mod
+import desloppify.engine._plan.scan_issue_reconcile as scan_reconcile_mod
+import desloppify.engine._plan.sync.review_import as reconcile_import_mod
 import desloppify.engine._plan.schema.helpers as schema_helpers_mod
 import desloppify.engine._plan.sync.auto_prune as sync_auto_prune_mod
 import desloppify.engine._plan.sync.context as sync_context_mod
@@ -15,7 +18,8 @@ import desloppify.engine._plan.sync.workflow as sync_workflow_mod
 import desloppify.engine._plan.triage.dismiss as triage_dismiss_mod
 import desloppify.engine._plan.triage.playbook as triage_playbook_mod
 import desloppify.engine._scoring.state_integration_subjective as scoring_subjective_mod
-import desloppify.engine._work_queue.lifecycle as lifecycle_mod
+import desloppify.engine._work_queue.snapshot as snapshot_mod
+import desloppify.engine._work_queue.synthetic as synthetic_mod
 
 
 def test_sync_context_helpers_cover_policy_and_fallback_paths() -> None:
@@ -196,6 +200,54 @@ def test_reconcile_review_import_prunes_stale_review_ids_even_without_new_ids(
     assert plan["clusters"]["manual/objective"]["issue_ids"] == ["smells::keep"]
 
 
+def test_reconcile_review_import_prunes_stale_triage_recovery_metadata(
+    monkeypatch,
+) -> None:
+    plan = {
+        "queue_order": ["review::live", "review::stale"],
+        "clusters": {},
+        "epic_triage_meta": {
+            "triaged_ids": ["review::live", "review::stale"],
+            "active_triage_issue_ids": ["review::live", "review::stale"],
+            "undispositioned_issue_ids": ["review::live", "review::stale"],
+            "undispositioned_issue_count": 2,
+        },
+    }
+    state = {"issues": {}}
+
+    monkeypatch.setattr(reconcile_import_mod, "compute_open_issue_ids", lambda _s: {"review::live"})
+    monkeypatch.setattr(reconcile_import_mod, "compute_new_issue_ids", lambda _p, _s: set())
+    monkeypatch.setattr(
+        reconcile_import_mod,
+        "sync_triage_needed",
+        lambda _p, _s, policy=None: SimpleNamespace(injected=[], deferred=False),
+    )
+
+    result = reconcile_import_mod.sync_plan_after_review_import(plan, state, policy=None)
+
+    assert result is not None
+    assert result.stale_pruned_from_queue == ["review::stale"]
+    assert plan["epic_triage_meta"]["triaged_ids"] == ["review::live", "review::stale"]
+    assert plan["epic_triage_meta"]["active_triage_issue_ids"] == ["review::live"]
+    assert plan["epic_triage_meta"]["undispositioned_issue_ids"] == ["review::live"]
+    assert plan["epic_triage_meta"]["undispositioned_issue_count"] == 1
+
+
+def test_reconcile_module_exports_scan_reconcile_only() -> None:
+    assert scan_reconcile_mod.__all__ == [
+        "ReconcileResult",
+        "reconcile_plan_after_scan",
+    ]
+    assert not hasattr(scan_reconcile_mod, "sync_plan_after_review_import")
+    assert not hasattr(scan_reconcile_mod, "ReviewImportSyncResult")
+
+
+def test_sync_package_includes_review_import_subdomain() -> None:
+    assert "review_import" in sync_pkg_mod.__all__
+    assert hasattr(reconcile_import_mod, "sync_plan_after_review_import")
+    assert hasattr(reconcile_import_mod, "ReviewImportSyncResult")
+
+
 def test_schema_migration_helpers_cover_legacy_cleanup() -> None:
     assert (
         schema_helpers_mod._has_synthesis_artifacts(
@@ -267,7 +319,7 @@ def test_auto_cluster_grouping_filters_to_open_unsuppressed_non_manual_items(
     monkeypatch.setattr(
         auto_cluster_sync_mod,
         "DETECTORS",
-        {"unused": SimpleNamespace(name="unused", needs_judgment=False)},
+        {"unused": SimpleNamespace(name="unused", needs_judgment=False, auto_queue=True)},
     )
 
     issues = {
@@ -390,7 +442,7 @@ def test_sync_issue_clusters_handles_name_collisions_and_user_modified_clusters(
     monkeypatch.setattr(
         auto_cluster_sync_mod,
         "DETECTORS",
-        {"unused": SimpleNamespace(name="unused", needs_judgment=False)},
+        {"unused": SimpleNamespace(name="unused", needs_judgment=False, auto_queue=True)},
     )
 
     changes = auto_cluster_sync_mod.sync_issue_clusters(
@@ -443,10 +495,11 @@ def test_sync_workflow_helpers_inject_expected_items(monkeypatch) -> None:
     r4 = sync_workflow_mod.sync_communicate_score_needed(
         plan,
         state,
-        policy=SimpleNamespace(unscored_ids={"subjective::x"}, has_objective_backlog=True),
-        scores_just_imported=True,
+        policy=SimpleNamespace(unscored_ids=set(), has_objective_backlog=True),
     )
-    assert r4.injected == ["workflow::communicate-score"]
+    assert r4.auto_resolved == ["workflow::communicate-score"]
+    assert plan["queue_order"] == []
+    assert plan["previous_plan_start_scores"] == {}
 
     monkeypatch.setattr(sync_workflow_mod.stale_policy_mod, "current_unscored_ids", lambda *_a, **_k: {"s"})
     assert sync_workflow_mod._no_unscored(state, policy=None) is False
@@ -539,7 +592,31 @@ def test_sync_import_scores_updates_metadata_on_consecutive_issues_only_import()
     assert meta["packet_sha256"] == "hash-v2"
 
 
-def test_sync_communicate_score_reinjects_after_trusted_score_import() -> None:
+def test_pending_import_scores_meta_ignores_malformed_refresh_state() -> None:
+    plan = {
+        "refresh_state": {
+            "pending_import_scores": "bad-shape",
+        }
+    }
+    state = {
+        "assessment_import_audit": [
+            {
+                "timestamp": "2026-03-10T10:00:00+00:00",
+                "mode": "issues_only",
+                "import_file": "/tmp/review.json",
+                "packet_sha256": "hash-from-audit",
+            }
+        ]
+    }
+
+    meta = sync_workflow_mod.pending_import_scores_meta(plan, state)
+
+    assert meta is not None
+    assert meta.import_file == "/tmp/review.json"
+    assert meta.packet_sha256 == "hash-from-audit"
+
+
+def test_sync_communicate_score_reinjects_after_trusted_score_import_when_sentinel_cleared() -> None:
     plan = {
         "queue_order": ["triage::observe"],
         "plan_start_scores": {
@@ -548,13 +625,11 @@ def test_sync_communicate_score_reinjects_after_trusted_score_import() -> None:
             "objective": 80.0,
             "verified": 80.0,
         },
-        "previous_plan_start_scores": {"strict": 65.0},
     }
 
     result = sync_workflow_mod.sync_communicate_score_needed(
         plan,
         state={"issues": {}},
-        scores_just_imported=True,
         current_scores=sync_workflow_mod.ScoreSnapshot(
             strict=74.5,
             overall=74.5,
@@ -563,10 +638,79 @@ def test_sync_communicate_score_reinjects_after_trusted_score_import() -> None:
         ),
     )
 
-    assert result.injected == ["workflow::communicate-score"]
-    assert plan["queue_order"][:2] == ["workflow::communicate-score", "triage::observe"]
+    assert result.auto_resolved == ["workflow::communicate-score"]
+    assert plan["queue_order"] == ["triage::observe"]
     assert plan["previous_plan_start_scores"]["strict"] == 70.0
     assert plan["plan_start_scores"]["strict"] == 74.5
+
+
+def test_sync_communicate_score_defers_when_subjective_items_still_queued() -> None:
+    plan = {
+        "queue_order": ["subjective::naming_quality", "triage::observe"],
+        "plan_start_scores": {"strict": 70.0},
+    }
+
+    result = sync_workflow_mod.sync_communicate_score_needed(
+        plan,
+        state={"issues": {}},
+        policy=SimpleNamespace(unscored_ids=set(), has_objective_backlog=True),
+        current_scores=sync_workflow_mod.ScoreSnapshot(
+            strict=74.5,
+            overall=74.5,
+            objective=97.5,
+            verified=97.4,
+        ),
+        defer_if_subjective_queued=True,
+    )
+
+    assert result.changes == 0
+    assert result.auto_resolved == []
+    assert "previous_plan_start_scores" not in plan
+
+
+def test_sync_communicate_score_still_auto_resolves_when_no_subjective_items_queued() -> None:
+    plan = {
+        "queue_order": ["triage::observe"],
+        "plan_start_scores": {"strict": 70.0},
+    }
+
+    result = sync_workflow_mod.sync_communicate_score_needed(
+        plan,
+        state={"issues": {}},
+        policy=SimpleNamespace(unscored_ids=set(), has_objective_backlog=True),
+        current_scores=sync_workflow_mod.ScoreSnapshot(
+            strict=74.5,
+            overall=74.5,
+            objective=97.5,
+            verified=97.4,
+        ),
+        defer_if_subjective_queued=True,
+    )
+
+    assert result.auto_resolved == ["workflow::communicate-score"]
+    assert plan["previous_plan_start_scores"]["strict"] == 70.0
+
+
+def test_sync_communicate_score_default_behavior_ignores_subjective_queue_contents() -> None:
+    plan = {
+        "queue_order": ["subjective::naming_quality", "triage::observe"],
+        "plan_start_scores": {"strict": 70.0},
+    }
+
+    result = sync_workflow_mod.sync_communicate_score_needed(
+        plan,
+        state={"issues": {}},
+        policy=SimpleNamespace(unscored_ids=set(), has_objective_backlog=True),
+        current_scores=sync_workflow_mod.ScoreSnapshot(
+            strict=74.5,
+            overall=74.5,
+            objective=97.5,
+            verified=97.4,
+        ),
+    )
+
+    assert result.auto_resolved == ["workflow::communicate-score"]
+    assert plan["previous_plan_start_scores"]["strict"] == 70.0
 
 
 def test_sync_workflow_injection_removes_stale_skip_entries() -> None:
@@ -590,9 +734,7 @@ def test_sync_workflow_injection_removes_stale_skip_entries() -> None:
     assert "workflow::create-plan" not in plan["skipped"]
 
 
-def test_subjective_integrity_helpers_apply_penalty_threshold(monkeypatch) -> None:
-    monkeypatch.setattr(scoring_subjective_mod, "matches_target_score", lambda score, target: score >= target)
-
+def test_subjective_integrity_helpers_disabled_policy() -> None:
     assessments = {
         "naming_quality": {"score": 95},
         "design_coherence": {"score": 96},
@@ -602,183 +744,471 @@ def test_subjective_integrity_helpers_apply_penalty_threshold(monkeypatch) -> No
         assessments,
         target=95,
     )
-    assert meta["status"] == "penalized"
-    assert set(meta["reset_dimensions"]) == {"design_coherence", "naming_quality"}
-    assert adjusted["naming_quality"]["score"] == 0.0
+    assert meta["status"] == "disabled"
+    assert meta["reset_dimensions"] == []
+    # Scores are preserved — no penalty applied
+    assert adjusted["naming_quality"]["score"] == 95
+    assert adjusted["design_coherence"]["score"] == 96
 
     assert scoring_subjective_mod._coerce_subjective_score({"score": "101"}) == 100.0
     assert scoring_subjective_mod._normalize_integrity_target(120.0) == 100.0
     assert scoring_subjective_mod._normalize_integrity_target(None) is None
 
 
-def test_lifecycle_filter_respects_initial_reviews_triage_and_endgame_rules() -> None:
-    initial_items = [
-        {"kind": "subjective_dimension", "id": "subjective::naming", "initial_review": True},
-        {"kind": "issue", "id": "unused::a", "detector": "unused"},
-    ]
-    filtered_initial = lifecycle_mod.apply_lifecycle_filter(initial_items)
-    assert filtered_initial == [initial_items[0]]
-
-    triage_and_objective = [
-        {"kind": "workflow_stage", "id": "triage::observe"},
-        {"kind": "issue", "id": "unused::a", "detector": "unused"},
-        {"kind": "subjective_dimension", "id": "subjective::naming", "initial_review": False},
-    ]
-    filtered_mid = lifecycle_mod.apply_lifecycle_filter(triage_and_objective)
-    assert all(not str(item.get("id", "")).startswith("triage::") for item in filtered_mid)
-    assert all(item.get("kind") != "subjective_dimension" for item in filtered_mid)
-
-    scan_before_every_postflight_phase = [
-        {"kind": "workflow_action", "id": "workflow::run-scan"},
-        {"kind": "workflow_action", "id": "workflow::communicate-score"},
-        {"kind": "workflow_stage", "id": "triage::observe"},
-        {"kind": "issue", "id": "review::src/a.py::naming", "detector": "review"},
-    ]
-    filtered_scan_phase = lifecycle_mod.apply_lifecycle_filter(
-        scan_before_every_postflight_phase
-    )
-    assert filtered_scan_phase == [scan_before_every_postflight_phase[0]]
-
-    subjective_before_score_and_triage = [
-        {"kind": "workflow_action", "id": "workflow::communicate-score"},
-        {"kind": "workflow_stage", "id": "triage::observe"},
-        {"kind": "issue", "id": "review::src/a.py::naming", "detector": "review"},
-    ]
-    filtered_subjective_phase = lifecycle_mod.apply_lifecycle_filter(
-        subjective_before_score_and_triage
-    )
-    assert filtered_subjective_phase == [subjective_before_score_and_triage[2]]
-
-    workflow_before_triage = [
-        {"kind": "workflow_action", "id": "workflow::communicate-score"},
-        {"kind": "workflow_stage", "id": "triage::observe"},
-    ]
-    filtered_workflow_phase = lifecycle_mod.apply_lifecycle_filter(workflow_before_triage)
-    assert filtered_workflow_phase == [workflow_before_triage[0]]
-
-    triage_only_items = [
-        {"kind": "workflow_stage", "id": "triage::observe"},
-        {"kind": "workflow_action", "id": "workflow::deferred-disposition"},
-    ]
-    filtered_deferred_phase = lifecycle_mod.apply_lifecycle_filter(triage_only_items)
-    assert filtered_deferred_phase == [triage_only_items[1]]
-
-    forced_items = [
-        {
-            "kind": "workflow_stage",
-            "id": "triage::observe",
-            "force_visible": True,
+def test_queue_snapshot_enforces_phase_boundaries() -> None:
+    state = {
+        "issues": {
+            "unused::a": {
+                "id": "unused::a",
+                "detector": "unused",
+                "status": "open",
+                "file": "src/a.py",
+                "tier": 1,
+                "confidence": "high",
+                "summary": "unused import",
+                "detail": {},
+            }
         },
-        {"kind": "issue", "id": "unused::a", "detector": "unused"},
-        {
-            "kind": "subjective_dimension",
-            "id": "subjective::naming",
-            "initial_review": False,
-            "force_visible": True,
+        "dimension_scores": {
+            "Naming quality": {
+                "score": 0.0,
+                "strict": 0.0,
+                "failing": 0,
+                "detectors": {"subjective_assessment": {"dimension_key": "naming_quality"}},
+            }
         },
-    ]
-    filtered_forced = lifecycle_mod.apply_lifecycle_filter(forced_items)
-    forced_ids = {str(item.get("id", "")) for item in filtered_forced}
-    assert "triage::observe" in forced_ids
-    assert "subjective::naming" in forced_ids
-
-
-def test_lifecycle_filter_treats_clusters_as_objective() -> None:
-    """Clusters containing objective issues should prevent triage from forcing."""
-    items = [
-        {"kind": "workflow_stage", "id": "triage::observe"},
-        {"kind": "cluster", "id": "auto/complexity_reduction", "detector": "complexity"},
-    ]
-    filtered = lifecycle_mod.apply_lifecycle_filter(items)
-    # Cluster is objective work — triage should be hidden, cluster shown
-    assert any(item["kind"] == "cluster" for item in filtered)
-    assert all(not str(item.get("id", "")).startswith("triage::") for item in filtered)
-
-
-def test_lifecycle_filter_forces_triage_when_only_subjective_clusters() -> None:
-    """Subjective review clusters should surface before triage once scan is done."""
-    items = [
-        {"kind": "workflow_stage", "id": "triage::observe"},
-        {"kind": "cluster", "id": "auto/subjective_review", "detector": "subjective_assessment"},
-    ]
-    filtered = lifecycle_mod.apply_lifecycle_filter(items)
-    assert filtered == [items[1]]
-
-
-def test_resolve_lifecycle_phase_corrects_stale_persisted_execute_state() -> None:
-    items = [{"kind": "workflow_action", "id": "workflow::run-scan"}]
-    plan = {"refresh_state": {"lifecycle_phase": "execute"}}
-
-    phase = lifecycle_mod.resolve_lifecycle_phase(items, plan=plan)
-
-    assert phase == "scan"
-
-
-def test_postflight_non_objective_detectors_match_non_objective_policy() -> None:
-    """Post-flight non-objective detectors should match the shared policy."""
-    from desloppify.engine.plan_queue import NON_OBJECTIVE_DETECTORS
-
-    assert lifecycle_mod.POSTFLIGHT_NON_OBJECTIVE_DETECTORS <= NON_OBJECTIVE_DETECTORS
-    assert lifecycle_mod.POSTFLIGHT_NON_OBJECTIVE_DETECTORS == NON_OBJECTIVE_DETECTORS
-
-
-def test_is_postflight_non_objective_item_uses_postflight_detector_set() -> None:
-    """Non-initial post-flight items should match the shared detector set."""
-    for det in lifecycle_mod.POSTFLIGHT_NON_OBJECTIVE_DETECTORS:
-        item = {"kind": "issue", "id": f"{det}::x", "detector": det}
-        assert lifecycle_mod._is_postflight_non_objective_item(item) is True
-    initial_review = {
-        "kind": "subjective_dimension",
-        "id": "subjective::naming",
-        "detector": "subjective_assessment",
-        "initial_review": True,
     }
-    assert lifecycle_mod._is_postflight_non_objective_item(initial_review) is False
+    initial = snapshot_mod.build_queue_snapshot(state, plan=None)
+    assert initial.phase == refresh_lifecycle_mod.LIFECYCLE_PHASE_REVIEW_INITIAL
+    assert [item["id"] for item in initial.execution_items] == ["subjective::naming_quality"]
 
-
-def test_lifecycle_filter_hides_subjective_review_issue_while_objective_work_exists() -> None:
-    items = [
-        {"kind": "issue", "id": "unused::a", "detector": "unused"},
+    execute = snapshot_mod.build_queue_snapshot(
         {
-            "kind": "issue",
-            "id": "subjective_review::src/a.py::changed",
-            "detector": "subjective_review",
+            **state,
+            "dimension_scores": {
+                "Naming quality": {
+                    "score": 70.0,
+                    "strict": 70.0,
+                    "failing": 1,
+                    "detectors": {"subjective_assessment": {"dimension_key": "naming_quality"}},
+                }
+            },
+            "subjective_assessments": {
+                "naming_quality": {"score": 70.0}
+            },
         },
+        plan={"queue_order": ["subjective::naming_quality"], "plan_start_scores": {"strict": 75.0}},
+    )
+    assert execute.phase == refresh_lifecycle_mod.LIFECYCLE_PHASE_SCAN
+    assert [item["id"] for item in execute.execution_items] == ["workflow::run-scan"]
+    backlog_ids = {item["id"] for item in execute.backlog_items}
+    assert "unused::a" in backlog_ids
+
+
+def test_queue_snapshot_keeps_executing_real_queue_items_before_postflight_scan() -> None:
+    state = {
+        "issues": {
+            "unused::a": {
+                "id": "unused::a",
+                "detector": "unused",
+                "status": "open",
+                "file": "src/a.py",
+                "tier": 1,
+                "confidence": "high",
+                "summary": "unused import",
+                "detail": {},
+            }
+        }
+    }
+    plan = {
+        "queue_order": ["unused::a", "workflow::communicate-score", "triage::observe"],
+        "plan_start_scores": {"strict": 80.0},
+        "refresh_state": {"lifecycle_phase": "execute"},
+    }
+
+    snapshot = snapshot_mod.build_queue_snapshot(state, plan=plan)
+
+    assert snapshot.phase == refresh_lifecycle_mod.LIFECYCLE_PHASE_EXECUTE
+    assert [item["id"] for item in snapshot.execution_items] == ["unused::a"]
+
+
+def test_queue_snapshot_does_not_execute_autofix_cluster_without_queue_ownership() -> None:
+    state = {
+        "issues": {
+            "unused::a": {
+                "id": "unused::a",
+                "detector": "unused",
+                "status": "open",
+                "file": "src/a.py",
+                "tier": 1,
+                "confidence": "high",
+                "summary": "unused import",
+                "detail": {},
+            }
+        }
+    }
+    plan = {
+        "queue_order": [],
+        "clusters": {
+            "auto/unused": {
+                "issue_ids": ["unused::a"],
+                "auto": True,
+                "action": "desloppify autofix unused-imports --dry-run",
+                "action_type": "auto_fix",
+                "execution_policy": "ephemeral_autopromote",
+            }
+        },
+        "plan_start_scores": {"strict": 80.0},
+    }
+
+    snapshot = snapshot_mod.build_queue_snapshot(state, plan=plan)
+
+    assert snapshot.phase == refresh_lifecycle_mod.LIFECYCLE_PHASE_SCAN
+    assert "unused::a" not in [item["id"] for item in snapshot.execution_items]
+    assert "unused::a" in {item["id"] for item in snapshot.backlog_items}
+
+
+def test_queue_snapshot_legacy_autofix_cluster_stays_backlog_without_queue_ownership() -> None:
+    state = {
+        "issues": {
+            "unused::a": {
+                "id": "unused::a",
+                "detector": "unused",
+                "status": "open",
+                "file": "src/a.py",
+                "tier": 1,
+                "confidence": "high",
+                "summary": "unused import",
+                "detail": {},
+            }
+        }
+    }
+    plan = {
+        "queue_order": [],
+        "clusters": {
+            "auto/unused": {
+                "name": "auto/unused",
+                "issue_ids": ["unused::a"],
+                "auto": True,
+                "action": "desloppify autofix unused-imports --dry-run",
+            }
+        },
+        "plan_start_scores": {"strict": 80.0},
+    }
+
+    snapshot = snapshot_mod.build_queue_snapshot(state, plan=plan)
+
+    assert snapshot.phase == refresh_lifecycle_mod.LIFECYCLE_PHASE_SCAN
+    assert "unused::a" not in [item["id"] for item in snapshot.execution_items]
+    assert "unused::a" in {item["id"] for item in snapshot.backlog_items}
+
+
+def test_queue_snapshot_non_autofix_auto_cluster_does_not_execute_without_queueing() -> None:
+    state = {
+        "issues": {
+            "dict_keys::a": {
+                "id": "dict_keys::a",
+                "detector": "dict_keys",
+                "status": "open",
+                "file": "src/a.py",
+                "tier": 1,
+                "confidence": "high",
+                "summary": "dict key mismatch",
+                "detail": {},
+            }
+        }
+    }
+    plan = {
+        "queue_order": [],
+        "clusters": {
+            "auto/dict_keys": {
+                "issue_ids": ["dict_keys::a"],
+                "auto": True,
+                "action": "review and refactor each issue",
+                "action_type": "refactor",
+                "execution_policy": "planned_only",
+            }
+        },
+        "plan_start_scores": {"strict": 80.0},
+    }
+
+    snapshot = snapshot_mod.build_queue_snapshot(state, plan=plan)
+
+    assert snapshot.phase != refresh_lifecycle_mod.LIFECYCLE_PHASE_EXECUTE
+    assert "dict_keys::a" not in [item["id"] for item in snapshot.execution_items]
+    assert "dict_keys::a" in {item["id"] for item in snapshot.backlog_items}
+
+
+def test_queue_snapshot_orders_scan_assessment_workflow_and_triage_postflight() -> None:
+    review_state = {
+        "issues": {
+            "review::src/a.py::naming": {
+                "id": "review::src/a.py::naming",
+                "detector": "review",
+                "status": "open",
+                "file": "src/a.py",
+                "tier": 1,
+                "confidence": "high",
+                "summary": "review finding",
+                "detail": {"dimension": "naming_quality"},
+            }
+        }
+    }
+    assessment_state = {
+        "issues": {
+            "review::src/a.py::naming": {
+                "id": "review::src/a.py::naming",
+                "detector": "review",
+                "status": "open",
+                "file": "src/a.py",
+                "tier": 1,
+                "confidence": "high",
+                "summary": "review finding",
+                "detail": {"dimension": "naming_quality"},
+            },
+            "subjective_review::naming_quality": {
+                "id": "subjective_review::naming_quality",
+                "detector": "subjective_review",
+                "status": "open",
+                "file": "src/a.py",
+                "tier": 1,
+                "confidence": "high",
+                "summary": "rerun request",
+                "detail": {"dimension": "naming_quality"},
+            },
+        },
+        "dimension_scores": {
+            "Naming quality": {
+                "score": 70.0,
+                "strict": 70.0,
+                "failing": 1,
+                "detectors": {
+                    "subjective_assessment": {"dimension_key": "naming_quality"},
+                },
+            },
+        },
+        "subjective_assessments": {
+            "naming_quality": {
+                "score": 70.0,
+                "needs_review_refresh": True,
+                "stale_since": "2026-01-01T00:00:00+00:00",
+            },
+        },
+    }
+    scan_plan = {
+        "queue_order": ["workflow::run-scan"],
+        "plan_start_scores": {"strict": 80.0},
+    }
+    scan_snapshot = snapshot_mod.build_queue_snapshot(review_state, plan=scan_plan)
+    assert scan_snapshot.phase == refresh_lifecycle_mod.LIFECYCLE_PHASE_SCAN
+    assert [item["id"] for item in scan_snapshot.execution_items] == ["workflow::run-scan"]
+
+    review_plan = {
+        "queue_order": ["workflow::communicate-score", "triage::observe"],
+        "plan_start_scores": {"strict": 80.0},
+        "refresh_state": {"postflight_scan_completed_at_scan_count": 1},
+    }
+    review_snapshot = snapshot_mod.build_queue_snapshot(review_state, plan=review_plan)
+    assert review_snapshot.phase == refresh_lifecycle_mod.LIFECYCLE_PHASE_WORKFLOW_POSTFLIGHT
+    assert [item["id"] for item in review_snapshot.execution_items] == ["workflow::communicate-score"]
+    assert "review::src/a.py::naming" in {item["id"] for item in review_snapshot.backlog_items}
+
+    triage_snapshot = snapshot_mod.build_queue_snapshot(
+        review_state,
+        plan={
+            "queue_order": ["triage::observe"],
+            "plan_start_scores": {"strict": 80.0},
+            "refresh_state": {"postflight_scan_completed_at_scan_count": 1},
+        },
+    )
+    assert triage_snapshot.phase == refresh_lifecycle_mod.LIFECYCLE_PHASE_TRIAGE_POSTFLIGHT
+    assert [item["id"] for item in triage_snapshot.execution_items] == ["triage::observe"]
+
+    assessment_with_review_snapshot = snapshot_mod.build_queue_snapshot(
+        assessment_state,
+        plan={
+            "queue_order": [],
+            "plan_start_scores": {"strict": 80.0},
+            "refresh_state": {"postflight_scan_completed_at_scan_count": 1},
+            "epic_triage_meta": {"triaged_ids": ["review::src/a.py::naming"]},
+        },
+    )
+    assert (
+        assessment_with_review_snapshot.phase
+        == refresh_lifecycle_mod.LIFECYCLE_PHASE_ASSESSMENT_POSTFLIGHT
+    )
+    # Subjective dimension item is suppressed when review issues cover the
+    # same dimension — the assessment request alone surfaces.
+    assert [item["id"] for item in assessment_with_review_snapshot.execution_items] == [
+        "subjective_review::naming_quality",
     ]
+    assert "review::src/a.py::naming" in {
+        item["id"] for item in assessment_with_review_snapshot.backlog_items
+    }
+    assert "subjective::naming_quality" not in {
+        item["id"] for item in assessment_with_review_snapshot.backlog_items
+    }
 
-    filtered = lifecycle_mod.apply_lifecycle_filter(items)
-
-    ids = {str(item.get("id", "")) for item in filtered}
-    assert "unused::a" in ids
-    assert "subjective_review::src/a.py::changed" not in ids
-
-
-def test_lifecycle_filter_hides_subjective_review_cluster_while_objective_work_exists() -> None:
-    items = [
-        {"kind": "issue", "id": "unused::a", "detector": "unused"},
-        {"kind": "cluster", "id": "auto/subjective_review", "detector": "subjective_review"},
-    ]
-
-    filtered = lifecycle_mod.apply_lifecycle_filter(items)
-
-    ids = {str(item.get("id", "")) for item in filtered}
-    assert "unused::a" in ids
-    assert "auto/subjective_review" not in ids
-
-
-def test_lifecycle_filter_shows_subjective_review_when_objective_queue_is_drained() -> None:
-    items = [
-        {"kind": "workflow_stage", "id": "triage::observe"},
+    assessment_only_snapshot = snapshot_mod.build_queue_snapshot(
         {
-            "kind": "issue",
-            "id": "subjective_review::src/a.py::changed",
-            "detector": "subjective_review",
+            key: value
+            for key, value in assessment_state.items()
+            if key != "issues"
+        }
+        | {
+            "issues": {
+                "subjective_review::naming_quality": assessment_state["issues"][
+                    "subjective_review::naming_quality"
+                ]
+            }
         },
+        plan={
+            "queue_order": [],
+            "plan_start_scores": {"strict": 80.0},
+            "refresh_state": {"postflight_scan_completed_at_scan_count": 1},
+        },
+    )
+    assert (
+        assessment_only_snapshot.phase
+        == refresh_lifecycle_mod.LIFECYCLE_PHASE_ASSESSMENT_POSTFLIGHT
+    )
+    assert [item["id"] for item in assessment_only_snapshot.execution_items] == [
+        "subjective::naming_quality",
+        "subjective_review::naming_quality",
     ]
+    assert "review::src/a.py::naming" not in {
+        item["id"] for item in assessment_only_snapshot.backlog_items
+    }
 
-    filtered = lifecycle_mod.apply_lifecycle_filter(items)
+    post_triage_snapshot = snapshot_mod.build_queue_snapshot(
+        review_state,
+        plan={
+            "queue_order": [],
+            "plan_start_scores": {"strict": 80.0},
+            "refresh_state": {"postflight_scan_completed_at_scan_count": 1},
+            "epic_triage_meta": {"triaged_ids": ["review::src/a.py::naming"]},
+        },
+    )
+    assert post_triage_snapshot.phase == refresh_lifecycle_mod.LIFECYCLE_PHASE_REVIEW_POSTFLIGHT
+    assert [item["id"] for item in post_triage_snapshot.execution_items] == ["review::src/a.py::naming"]
 
-    assert filtered == [items[1]]
+    workflow_snapshot = snapshot_mod.build_queue_snapshot(
+        {
+            "dimension_scores": {
+                "Naming quality": {
+                    "score": 100.0,
+                    "strict": 100.0,
+                    "failing": 0,
+                    "detectors": {
+                        "subjective_assessment": {"dimension_key": "naming_quality"},
+                    },
+                }
+            },
+            "subjective_assessments": {
+                "naming_quality": {
+                    "score": 100.0,
+                    "needs_review_refresh": False,
+                }
+            },
+            "issues": {},
+        },
+        plan={
+            "queue_order": ["workflow::communicate-score", "triage::observe"],
+            "refresh_state": {"postflight_scan_completed_at_scan_count": 1},
+        },
+    )
+    assert workflow_snapshot.phase == refresh_lifecycle_mod.LIFECYCLE_PHASE_WORKFLOW_POSTFLIGHT
+    assert [item["id"] for item in workflow_snapshot.execution_items] == ["workflow::communicate-score"]
+
+    assessment_beats_workflow_snapshot = snapshot_mod.build_queue_snapshot(
+        assessment_state,
+        plan={
+            "queue_order": ["workflow::communicate-score", "triage::observe"],
+            "refresh_state": {
+                "postflight_scan_completed_at_scan_count": 1,
+                "lifecycle_phase": "plan",
+            },
+        },
+    )
+    # Assessment comes before workflow in the postflight sequence, so when
+    # both assessment items and non-pre-review workflow items are present,
+    # assessment wins the display phase.
+    assert (
+        assessment_beats_workflow_snapshot.phase
+        == refresh_lifecycle_mod.LIFECYCLE_PHASE_ASSESSMENT_POSTFLIGHT
+    )
+
+
+def test_build_subjective_items_suppresses_same_cycle_review_refresh_during_workflow() -> None:
+    items = synthetic_mod.build_subjective_items(
+        {
+            "assessment_import_audit": [
+                {"timestamp": "2026-03-13T04:19:00+00:00", "mode": "trusted_internal"}
+            ],
+            "dimension_scores": {
+                "Naming quality": {
+                    "score": 70.0,
+                    "strict": 70.0,
+                    "failing": 1,
+                    "detectors": {
+                        "subjective_assessment": {"dimension_key": "naming_quality"},
+                    },
+                }
+            },
+            "subjective_assessments": {
+                "naming_quality": {
+                    "score": 70.0,
+                    "assessed_at": "2026-03-13T04:19:00+00:00",
+                    "needs_review_refresh": True,
+                    "refresh_reason": "review_issue_wontfix",
+                    "stale_since": "2026-03-13T04:39:00+00:00",
+                }
+            },
+        },
+        {},
+        threshold=95.0,
+        plan={
+            "refresh_state": {
+                "lifecycle_phase": "plan",
+                "postflight_scan_completed_at_scan_count": 1,
+            }
+        },
+    )
+
+    assert items == []
+
+
+def test_queue_snapshot_prefers_deferred_disposition_over_run_scan() -> None:
+    plan = {
+        "queue_order": [],
+        "skipped": {"unused::a": {"kind": "temporary"}},
+        "plan_start_scores": {"strict": 75.0},
+    }
+    state = {
+        "issues": {
+            "unused::a": {
+                "id": "unused::a",
+                "detector": "unused",
+                "status": "open",
+                "file": "src/a.py",
+                "tier": 1,
+                "confidence": "high",
+                "summary": "unused import",
+                "detail": {},
+            }
+        }
+    }
+    snapshot = snapshot_mod.build_queue_snapshot(state, plan=plan)
+    assert snapshot.phase == refresh_lifecycle_mod.LIFECYCLE_PHASE_SCAN
+    assert [item["id"] for item in snapshot.execution_items] == ["workflow::deferred-disposition"]
+
+
+def test_lifecycle_phase_constants_are_canonical() -> None:
+    assert refresh_lifecycle_mod.LIFECYCLE_PHASE_REVIEW_INITIAL == "review_initial"
+    assert refresh_lifecycle_mod.LIFECYCLE_PHASE_ASSESSMENT_POSTFLIGHT == "assessment"
+    assert refresh_lifecycle_mod.LIFECYCLE_PHASE_REVIEW_POSTFLIGHT == "review"
+    assert refresh_lifecycle_mod.LIFECYCLE_PHASE_WORKFLOW_POSTFLIGHT == "workflow"
+    assert refresh_lifecycle_mod.LIFECYCLE_PHASE_TRIAGE_POSTFLIGHT == "triage"
 
 
 def test_triage_playbook_commands_cover_runner_and_stage_validation() -> None:

@@ -17,7 +17,7 @@ from desloppify.intelligence.narrative.action_engine_routing import (
     _dimension_name,
 )
 from desloppify.intelligence.narrative.action_models import ActionContext, ActionItem
-from desloppify.languages import get_lang
+from desloppify.languages.framework import get_lang
 from desloppify.state_io import StateModel
 
 
@@ -75,7 +75,7 @@ def _fixer_has_applicable_issues(
         and not issue.get("suppressed")
         and issue.get("detector") == "smells"
         and issue.get("detail", {}).get("smell_id") == smell_id
-        for issue in state.get("issues", {}).values()
+        for issue in (state.get("work_items") or state.get("issues", {})).values()
     )
 
 

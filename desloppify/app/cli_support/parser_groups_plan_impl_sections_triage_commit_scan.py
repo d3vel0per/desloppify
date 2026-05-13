@@ -14,8 +14,9 @@ examples:
   desloppify plan triage
   desloppify plan triage --run-stages --runner codex
   desloppify plan triage --run-stages --runner claude
+  desloppify plan triage --run-stages --runner rovodev
   desloppify plan triage --run-stages --runner codex --only-stages organize
-  desloppify plan triage --stage observe --report "..."   # manual fallback
+  desloppify plan triage --stage strategize --report '{"score_trend":"stable","debt_trend":"stable"}'   # manual fallback
   desloppify plan triage --confirm-existing --note "..." --strategy "same" --confirmed "I reviewed the new issues and the existing plan still holds."\
 """,
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -23,13 +24,18 @@ examples:
     p_triage.add_argument(
         "--stage",
         type=str,
-        choices=["observe", "reflect", "organize", "enrich", "sense-check"],
+        choices=["strategize", "observe", "reflect", "organize", "enrich", "sense-check"],
         default=None,
         help="Stage to record",
     )
     p_triage.add_argument(
         "--report", type=str, default=None,
         help="Stage report text",
+    )
+    p_triage.add_argument(
+        "--report-file", type=str, default=None,
+        dest="report_file",
+        help="Read stage report text from a file (--report takes precedence)",
     )
     p_triage.add_argument(
         "--complete", action="store_true", default=False,
@@ -54,7 +60,7 @@ examples:
     p_triage.add_argument(
         "--confirm",
         type=str,
-        choices=["observe", "reflect", "organize", "enrich", "sense-check"],
+        choices=["strategize", "observe", "reflect", "organize", "enrich", "sense-check"],
         default=None,
         help="Confirm a completed stage (shows summary, requires --attestation)",
     )
@@ -74,6 +80,12 @@ examples:
         "--dry-run", action="store_true", default=False,
         help="Preview mode",
     )
+    p_triage.add_argument(
+        "--show-requirements",
+        action="store_true",
+        default=False,
+        help="Print validation requirements for --stage, or all stages when --stage is omitted",
+    )
 
     # Subagent runner
     p_triage.add_argument(
@@ -81,7 +93,7 @@ examples:
         help="Preferred: run triage stages via the codex/claude staged runner",
     )
     p_triage.add_argument(
-        "--runner", choices=["codex", "claude"], default="codex",
+        "--runner", choices=["codex", "claude", "rovodev"], default="codex",
         help="Runner for --run-stages (default: codex)",
     )
     p_triage.add_argument(
@@ -97,7 +109,7 @@ examples:
     p_triage.add_argument(
         "--stage-prompt",
         type=str,
-        choices=["observe", "reflect", "organize", "enrich", "sense-check"],
+        choices=["strategize", "observe", "reflect", "organize", "enrich", "sense-check"],
         default=None,
         help="Print the current prompt for a stage (built from live plan data)",
     )

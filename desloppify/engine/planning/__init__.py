@@ -6,11 +6,11 @@ and does not own plan persistence or queue mutation.
 Ownership contract:
 - ``engine.plan_state``: persisted plan state/schema/policy surface.
 - ``engine.plan_ops``: queue/cluster/skip/annotation mutations.
-- ``engine.plan_queue``: reconcile/sync lifecycle orchestration.
+- ``engine._plan`` + ``engine._work_queue``: lifecycle/orchestration internals.
 - ``engine.plan_triage``: triage prompts/commands/contracts.
 - ``engine.planning`` (this package): read-only rendering/query helpers only.
 
-``engine._plan`` remains internal implementation detail.
+``engine._plan`` remains internal implementation detail outside plan/queue code.
 """
 
 from __future__ import annotations
@@ -34,6 +34,19 @@ def generate_plan_md(state: PlanState, plan: dict | None = None) -> str:
     if plan is None:
         return _generate_plan_md(state)
     return _generate_plan_md(state, plan)
+
+
+def generate_issues(
+    path: Path,
+    lang: LangConfig | LangRun | None = None,
+    *,
+    options: PlanScanOptions | None = None,
+) -> tuple[list[Issue], dict[str, int]]:
+    from desloppify.engine.planning.scan import generate_issues as _generate_issues
+
+    if options is None:
+        return _generate_issues(path, lang)
+    return _generate_issues(path, lang, options=options)
 
 
 def get_next_item(
@@ -67,6 +80,7 @@ def get_next_items(
 
 __all__ = [
     "CONFIDENCE_ORDER",
+    "generate_issues",
     "generate_plan_md",
     "get_next_item",
     "get_next_items",

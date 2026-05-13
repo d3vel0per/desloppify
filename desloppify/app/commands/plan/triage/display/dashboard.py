@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import argparse
 
-from desloppify.app.commands.helpers.display import short_issue_id
+from desloppify.app.commands.helpers.issue_id_display import short_issue_id
 from desloppify.base.output.terminal import colorize
 from desloppify.base.output.user_message import print_user_message
+from desloppify.engine.plan_triage import build_triage_snapshot
 
 from .layout import (
     print_action_guidance,
@@ -16,11 +17,11 @@ from .layout import (
     show_plan_summary,
 )
 from .primitives import print_stage_progress
-from ..helpers import (
+from ..review_coverage import (
     cluster_issue_ids,
-    print_cascade_clear_feedback,
     triage_coverage,
 )
+from ..stage_queue import print_cascade_clear_feedback
 from ..services import TriageServices, default_triage_services
 
 
@@ -181,12 +182,12 @@ def print_reflect_dashboard(
     resolved_services = services or default_triage_services()
     completed = getattr(si, "completed_clusters", [])
     resolved = getattr(si, "resolved_issues", {})
-    open_issues = getattr(si, "open_issues", {})
+    review_issues = getattr(si, "review_issues", getattr(si, "open_issues", {}))
 
     _print_completed_clusters(completed)
     _print_resolved_issue_deltas(resolved)
     _print_recurring_or_first_triage(
-        recurring=resolved_services.detect_recurring_patterns(open_issues, resolved),
+        recurring=resolved_services.detect_recurring_patterns(review_issues, resolved),
         completed=completed,
         resolved=resolved,
     )
@@ -250,6 +251,41 @@ def _print_recurring_or_first_triage(
     print(colorize("  - What's the overall arc of work and why?", "dim"))
 
 
+def _print_strategist_briefing(meta: dict) -> None:
+    briefing = meta.get("strategist_briefing", {})
+    if not isinstance(briefing, dict):
+        return
+    focus = [
+        str(entry.get("name", "")).strip()
+        for entry in briefing.get("focus_dimensions", [])
+        if isinstance(entry, dict) and str(entry.get("name", "")).strip()
+    ]
+    if not briefing and not focus:
+        return
+    print(colorize("\n  ╭─ Strategist Briefing ─────────────────────────────╮", "cyan"))
+    print(
+        colorize(
+            "  │ "
+            f"Score trend: {briefing.get('score_trend', 'stable'):<10} "
+            f"Debt trend: {briefing.get('debt_trend', 'stable'):<10}"
+            " │",
+            "cyan",
+        )
+    )
+    focus_line = ", ".join(focus[:3]) or "none"
+    print(colorize(f"  │ Focus: {focus_line[:42]:<42} │", "cyan"))
+    print(
+        colorize(
+            "  │ "
+            f"Rework warnings: {len(briefing.get('rework_warnings', []) or [])}  "
+            f"Anti-patterns: {len(briefing.get('anti_patterns', []) or [])}"
+            " │",
+            "cyan",
+        )
+    )
+    print(colorize("  ╰───────────────────────────────────────────────────╯", "cyan"))
+
+
 def cmd_triage_dashboard(
     args: argparse.Namespace,
     *,
@@ -261,18 +297,21 @@ def cmd_triage_dashboard(
     state = runtime.state
     plan = resolved_services.load_plan()
     si = resolved_services.collect_triage_input(plan, state)
+    snapshot = build_triage_snapshot(plan, state)
     meta = plan.get("epic_triage_meta", {})
     stages = meta.get("triage_stages", {})
 
-    print_dashboard_header(si, stages, meta, plan)
-    print_action_guidance(stages, meta, si, plan)
+    print_dashboard_header(si, stages, meta, plan, snapshot=snapshot)
+    _print_strategist_briefing(meta)
+    print_action_guidance(stages, meta, si, plan, snapshot=snapshot)
     print_prior_stage_reports(stages)
-    print_issues_by_dimension(si.open_issues)
+    review_issues = getattr(si, "review_issues", getattr(si, "open_issues", {}))
+    print_issues_by_dimension(review_issues)
 
     if "observe" in stages and "reflect" not in stages:
         print_reflect_dashboard(si, plan, services=resolved_services)
 
-    print_progress(plan, si.open_issues)
+    print_progress(plan, review_issues)
 
 
 __all__ = [

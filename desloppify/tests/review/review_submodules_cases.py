@@ -130,7 +130,7 @@ class TestGetFileIssues:
         assert get_file_issues(empty_state, "src/foo.ts") == []
 
     def test_finds_matching(self, empty_state):
-        empty_state["issues"] = {
+        empty_state["work_items"] = {
             "f1": {
                 "detector": "smells",
                 "file": "src/foo.ts",
@@ -270,7 +270,11 @@ class TestBuildFileRequests:
 class TestBuildInvestigationBatches:
     def test_empty_context(self, mock_lang):
         result = _build_investigation_batches({}, mock_lang)
-        assert result == []  # No files -> no batches
+        # One batch per dimension, even with empty context
+        assert len(result) >= 1
+        for batch in result:
+            assert "name" in batch
+            assert "dimensions" in batch
 
     def test_batches_with_data(self, mock_lang):
         ctx = {
@@ -284,8 +288,26 @@ class TestBuildInvestigationBatches:
         }
         result = _build_investigation_batches(ctx, mock_lang)
         assert len(result) >= 1
-        assert result[0]["name"] == "cross_module_architecture"
-        assert "src/big.ts" in result[0]["files_to_read"]
+        names = [b["name"] for b in result]
+        assert "cross_module_architecture" in names
+        arch_batch = next(b for b in result if b["name"] == "cross_module_architecture")
+        assert "files_to_read" not in arch_batch
+        assert arch_batch["dimensions"] == ["cross_module_architecture"]
+
+    def test_batches_assign_personas_round_robin(self, mock_lang):
+        result = _build_investigation_batches({}, mock_lang)
+
+        assert [batch["persona"] for batch in result[:5]] == [
+            "Pragmatist",
+            "Architect",
+            "Bug Hunter",
+            "Migrator",
+            "Pragmatist",
+        ]
+        first = result[0]
+        assert first["name"]
+        assert first["dimensions"] == [first["name"]]
+        assert first["why"] == f"{first['name']} review"
 
 
 class TestPrepareReview:
@@ -421,4 +443,3 @@ class TestStoreAssessments:
         assert stored["components"] == ["Abstraction Leverage", "Indirection Cost"]
         assert stored["component_scores"]["Abstraction Leverage"] == 74.0
         assert stored["component_scores"]["Indirection Cost"] == 68.0
-

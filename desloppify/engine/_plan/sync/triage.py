@@ -13,6 +13,10 @@ from desloppify.engine._plan.constants import (
 )
 from desloppify.engine._plan.schema import PlanModel, ensure_plan_defaults
 from desloppify.engine._plan.policy.subjective import SubjectiveVisibility
+from desloppify.engine._plan.triage.lifecycle import (
+    ensure_active_triage_issue_ids,
+    inject_triage_stages,
+)
 from desloppify.engine._state.schema import StateModel
 
 from .defer_policy import (
@@ -26,11 +30,13 @@ from .triage_start_policy import decide_triage_start
 _TRIAGE_DEFER_META_KEY = "triage_defer_state"
 _TRIAGE_DEFER_IDS_FIELD = "deferred_review_ids"
 _TRIAGE_FORCE_VISIBLE_KEY = "triage_force_visible"
+_WORKFLOW_PLAN_JUST_RESOLVED_KEY = "workflow_plan_just_resolved"
 
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
 
 def _new_review_ids_since_triage(
     state: StateModel,
@@ -38,7 +44,15 @@ def _new_review_ids_since_triage(
 ) -> set[str]:
     """Return review issue IDs that are new since the last triage."""
     triaged_ids = set(meta.get("triaged_ids", []))
-    return stale_policy_mod.open_review_ids(state) - triaged_ids
+    active_ids = set(meta.get("active_triage_issue_ids", []))
+    known_ids = triaged_ids | active_ids
+    return stale_policy_mod.open_review_ids(state) - known_ids if known_ids else set()
+
+
+def _baseline_triage_issue_ids(meta: dict) -> set[str]:
+    triaged_ids = set(meta.get("triaged_ids", []))
+    active_ids = set(meta.get("active_triage_issue_ids", []))
+    return triaged_ids | active_ids
 
 
 def _prune_all_triage_stages(order: list[str]) -> None:
@@ -59,7 +73,15 @@ def _inject_pending_triage_stages(
     Always appends to the back — new items never reorder existing queue.
     Returns list of injected stage IDs.
     """
-    stage_names = ("observe", "reflect", "organize", "enrich", "sense-check", "commit")
+    stage_names = (
+        "strategize",
+        "observe",
+        "reflect",
+        "organize",
+        "enrich",
+        "sense-check",
+        "commit",
+    )
     existing = set(order)
     injected: list[str] = []
     for sid, name in zip(TRIAGE_STAGE_IDS, stage_names, strict=False):
@@ -135,6 +157,8 @@ def _prune_stale_present_stages(
     result = QueueSyncResult()
     if not last_hash or confirmed or recorded_unconfirmed:
         return result
+    if not _baseline_triage_issue_ids(meta) and stale_policy_mod.open_review_ids(state):
+        return result
     new_since_triage = _new_review_ids_since_triage(state, meta)
     if new_since_triage:
         return result
@@ -157,8 +181,7 @@ def _backfill_partial_triage_snapshot(
 ) -> None:
     stages = meta.get("triage_stages", {})
     has_completed_stage = any(
-        isinstance(v, dict) and v.get("confirmed_at")
-        for v in stages.values()
+        isinstance(v, dict) and v.get("confirmed_at") for v in stages.values()
     )
     if not has_completed_stage or meta.get("triaged_ids") or last_hash:
         return
@@ -167,6 +190,17 @@ def _backfill_partial_triage_snapshot(
         meta["triaged_ids"] = current_review
         meta["issue_snapshot_hash"] = stale_policy_mod.review_issue_snapshot_hash(state)
         plan["epic_triage_meta"] = meta
+
+
+def _consume_workflow_plan_resolution_marker(plan: PlanModel, meta: dict) -> bool:
+    """Consume the transient marker written before reconcile by workflow resolve."""
+    refresh_state = plan.get("refresh_state")
+    consumed = False
+    if isinstance(refresh_state, dict):
+        consumed = bool(refresh_state.pop(_WORKFLOW_PLAN_JUST_RESOLVED_KEY, None))
+    if meta.pop(_WORKFLOW_PLAN_JUST_RESOLVED_KEY, None):
+        consumed = True
+    return consumed
 
 
 def _defer_or_inject_triage(
@@ -232,6 +266,8 @@ def _sync_hash_change(
     current_hash: str,
 ) -> QueueSyncResult:
     new_since_triage = _new_review_ids_since_triage(state, meta)
+    if not new_since_triage and not _baseline_triage_issue_ids(meta):
+        new_since_triage = stale_policy_mod.open_review_ids(state)
     if new_since_triage:
         return _defer_or_inject_triage(
             plan=plan,
@@ -253,6 +289,7 @@ def _sync_hash_change(
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
+
 
 def is_triage_stale(plan: PlanModel, state: StateModel) -> bool:
     """Side-effect-free check: is triage needed?
@@ -311,8 +348,19 @@ def sync_triage_needed(
     result = QueueSyncResult()
     order: list[str] = plan["queue_order"]
     meta = plan.get("epic_triage_meta", {})
+    if not isinstance(meta, dict):
+        meta = {}
+        plan["epic_triage_meta"] = meta
     confirmed = confirmed_triage_stage_names(meta)
     recorded_unconfirmed = recorded_unconfirmed_triage_stage_names(meta)
+
+    if _consume_workflow_plan_resolution_marker(plan, meta):
+        if stale_policy_mod.open_review_ids(state):
+            ensure_active_triage_issue_ids(plan, state)
+            _mark_triage_ready(plan, meta)
+            injected = inject_triage_stages(plan)
+            return QueueSyncResult(injected=injected)
+        _store_triage_meta(plan, meta)
 
     # Check if any triage stage is already in queue
     already_present = any(sid in order for sid in TRIAGE_IDS)

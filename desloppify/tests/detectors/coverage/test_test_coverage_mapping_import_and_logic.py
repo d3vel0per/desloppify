@@ -6,6 +6,7 @@ import pytest
 
 import desloppify.languages.typescript.test_coverage as ts_cov
 from desloppify.engine.detectors.coverage.mapping import (
+    _build_prod_module_index,
     analyze_test_quality,
     import_based_mapping,
     naming_based_mapping,
@@ -76,6 +77,25 @@ class TestNamingBasedMapping:
         production_files = {"src/utils.tsx"}
         result = naming_based_mapping(test_files, production_files, "typescript")
         assert result == {"src/utils.tsx"}
+
+    def test_typescript_test_ts_finds_tsx_source(self):
+        """Closes #507: .test.ts must find .tsx production files."""
+        test_files = {"src/components/OverlayEditor.test.ts"}
+        production_files = {"src/components/OverlayEditor.tsx"}
+        result = naming_based_mapping(test_files, production_files, "typescript")
+        assert result == {"src/components/OverlayEditor.tsx"}
+
+    def test_typescript_test_tsx_finds_ts_source(self):
+        test_files = {"src/utils/parser.test.tsx"}
+        production_files = {"src/utils/parser.ts"}
+        result = naming_based_mapping(test_files, production_files, "typescript")
+        assert result == {"src/utils/parser.ts"}
+
+    def test_typescript_spec_ts_finds_jsx_source(self):
+        test_files = {"src/Button.spec.ts"}
+        production_files = {"src/Button.jsx"}
+        result = naming_based_mapping(test_files, production_files, "typescript")
+        assert result == {"src/Button.jsx"}
 
     def test_no_match(self):
         test_files = {"src/test_foo.py"}
@@ -235,6 +255,24 @@ class TestResolveBarrelReexports:
         assert barrel in result
         assert utils in result
         assert helpers in result
+
+    def test_prod_module_index_drops_ambiguous_basename_aliases(
+        self,
+        tmp_path,
+        monkeypatch,
+    ):
+        util_a = _write_file(tmp_path, "pkg/util.py", "# a\n")
+        util_b = _write_file(tmp_path, "services/util.py", "# b\n")
+        monkeypatch.setattr(
+            "desloppify.engine.detectors.coverage.mapping.get_project_root",
+            lambda: tmp_path,
+        )
+
+        index = _build_prod_module_index({util_a, util_b})
+
+        assert index["pkg.util"] == util_a
+        assert index["services.util"] == util_b
+        assert "util" not in index
 
 
 # ── Comment stripping in assertion counting ──────────────

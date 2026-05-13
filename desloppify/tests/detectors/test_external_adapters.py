@@ -13,24 +13,48 @@ import subprocess
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 # ── Knip adapter ────────────────────────────────────────────────────────────
 from desloppify.languages.typescript.detectors.knip_adapter import detect_with_knip
 
 
 class TestKnipAdapter:
-    def _run_detect(self, stdout: str):
+    def _run_detect(self, stdout: str, tmp_path: Path | None = None):
         """Patch subprocess.run to return a synthetic Knip result."""
         mock_result = MagicMock()
         mock_result.stdout = stdout
-        with patch("subprocess.run", return_value=mock_result):
-            return detect_with_knip(Path("/fake/project"))
+        if tmp_path is None:
+            # Use a temp dir so the node_modules pre-check passes
+            import tempfile
+            with tempfile.TemporaryDirectory() as td:
+                p = Path(td)
+                (p / "node_modules" / ".bin").mkdir(parents=True)
+                (p / "node_modules" / ".bin" / "knip").touch()
+                with patch(
+                    "desloppify.languages.typescript.detectors.knip_adapter.shutil.which",
+                    return_value="/usr/bin/npx",
+                ), patch("subprocess.run", return_value=mock_result):
+                    return detect_with_knip(p)
+        else:
+            with patch(
+                "desloppify.languages.typescript.detectors.knip_adapter.shutil.which",
+                return_value="/usr/bin/npx",
+            ), patch("subprocess.run", return_value=mock_result):
+                return detect_with_knip(tmp_path)
 
     def test_returns_none_when_knip_not_installed(self):
-        with patch("subprocess.run", side_effect=FileNotFoundError("npx not found")):
+        with patch(
+            "desloppify.languages.typescript.detectors.knip_adapter.shutil.which",
+            return_value="/usr/bin/npx",
+        ), patch("subprocess.run", side_effect=FileNotFoundError("npx not found")):
             assert detect_with_knip(Path("/fake/project")) is None
 
     def test_returns_none_on_timeout(self):
-        with patch("subprocess.run", side_effect=subprocess.TimeoutExpired("npx", 120)):
+        with patch(
+            "desloppify.languages.typescript.detectors.knip_adapter.shutil.which",
+            return_value="/usr/bin/npx",
+        ), patch("subprocess.run", side_effect=subprocess.TimeoutExpired("npx", 120)):
             assert detect_with_knip(Path("/fake/project")) is None
 
     def test_returns_none_on_empty_output(self):
@@ -44,6 +68,8 @@ class TestKnipAdapter:
         assert result == []
 
     def test_parses_dead_exports(self, tmp_path):
+        (tmp_path / "node_modules" / ".bin").mkdir(parents=True)
+        (tmp_path / "node_modules" / ".bin" / "knip").touch()
         f = tmp_path / "utils.ts"
         f.write_text("export function unused() {}")
         payload = json.dumps(
@@ -60,7 +86,10 @@ class TestKnipAdapter:
         )
         mock_result = MagicMock()
         mock_result.stdout = payload
-        with patch("subprocess.run", return_value=mock_result):
+        with patch(
+            "desloppify.languages.typescript.detectors.knip_adapter.shutil.which",
+            return_value="/usr/bin/npx",
+        ), patch("subprocess.run", return_value=mock_result):
             result = detect_with_knip(tmp_path)
         assert result is not None
         assert len(result) == 1
@@ -69,6 +98,8 @@ class TestKnipAdapter:
         assert result[0]["line"] == 1
 
     def test_parses_dead_type_exports(self, tmp_path):
+        (tmp_path / "node_modules" / ".bin").mkdir(parents=True)
+        (tmp_path / "node_modules" / ".bin" / "knip").touch()
         f = tmp_path / "types.ts"
         f.write_text("export type MyType = string;")
         payload = json.dumps(
@@ -83,12 +114,17 @@ class TestKnipAdapter:
         )
         mock_result = MagicMock()
         mock_result.stdout = payload
-        with patch("subprocess.run", return_value=mock_result):
+        with patch(
+            "desloppify.languages.typescript.detectors.knip_adapter.shutil.which",
+            return_value="/usr/bin/npx",
+        ), patch("subprocess.run", return_value=mock_result):
             result = detect_with_knip(tmp_path)
         assert result is not None
         assert any(e["kind"] == "type" and e["name"] == "MyType" for e in result)
 
     def test_skips_files_outside_scan_path(self, tmp_path):
+        (tmp_path / "node_modules" / ".bin").mkdir(parents=True)
+        (tmp_path / "node_modules" / ".bin" / "knip").touch()
         payload = json.dumps(
             {
                 "issues": [
@@ -101,7 +137,10 @@ class TestKnipAdapter:
         )
         mock_result = MagicMock()
         mock_result.stdout = payload
-        with patch("subprocess.run", return_value=mock_result):
+        with patch(
+            "desloppify.languages.typescript.detectors.knip_adapter.shutil.which",
+            return_value="/usr/bin/npx",
+        ), patch("subprocess.run", return_value=mock_result):
             result = detect_with_knip(tmp_path)
         assert result == []
 
@@ -491,18 +530,59 @@ class TestBanditExcludeIntegration:
 
 from desloppify.engine.detectors.jscpd_adapter import (  # noqa: E402
     _parse_jscpd_report,
+    _run_jscpd_command,
     detect_with_jscpd,
 )
 
 
 class TestJscpdAdapter:
     def test_returns_none_when_jscpd_not_installed(self, tmp_path):
-        with patch("subprocess.run", side_effect=FileNotFoundError("npx not found")):
+        with patch(
+            "desloppify.engine.detectors.jscpd_adapter._resolve_jscpd_command",
+            return_value=None,
+        ):
             assert detect_with_jscpd(tmp_path) is None
 
     def test_returns_none_on_timeout(self, tmp_path):
-        with patch("subprocess.run", side_effect=subprocess.TimeoutExpired("npx", 120)):
+        with patch(
+            "desloppify.engine.detectors.jscpd_adapter._resolve_jscpd_command",
+            return_value=["/usr/bin/npx", "--yes", "jscpd"],
+        ), patch(
+            "desloppify.engine.detectors.jscpd_adapter._run_jscpd_command",
+            side_effect=subprocess.TimeoutExpired("npx", 120),
+        ):
             assert detect_with_jscpd(tmp_path) is None
+
+    def test_timeout_kills_jscpd_process_group(self):
+        class FakeProc:
+            pid = 4321
+            returncode = None
+            calls = 0
+
+            def communicate(self, timeout=None):
+                self.calls += 1
+                if timeout is not None:
+                    raise subprocess.TimeoutExpired(["jscpd"], timeout)
+                self.returncode = -9
+                return "", ""
+
+        fake_proc = FakeProc()
+        with patch(
+            "desloppify.engine.detectors.jscpd_adapter.subprocess.Popen",
+            return_value=fake_proc,
+        ) as popen, patch(
+            "desloppify.engine.detectors.jscpd_adapter.os.getpgid",
+            return_value=9876,
+        ), patch(
+            "desloppify.engine.detectors.jscpd_adapter.os.killpg",
+        ) as killpg:
+            with pytest.raises(subprocess.TimeoutExpired):
+                _run_jscpd_command(["jscpd"], timeout=1)
+
+        popen.assert_called_once()
+        assert popen.call_args.kwargs["start_new_session"] is True
+        killpg.assert_called_once()
+        assert killpg.call_args.args[0] == 9876
 
     def test_returns_empty_on_no_duplicates(self, tmp_path):
         result = _parse_jscpd_report({"duplicates": []}, tmp_path)
@@ -511,7 +591,12 @@ class TestJscpdAdapter:
     def test_returns_none_on_invalid_json_file(self, tmp_path):
         bad_report = tmp_path / "jscpd-report.json"
         bad_report.write_text("not-json")
-        with patch("subprocess.run"), patch("tempfile.TemporaryDirectory") as mock_td:
+        with patch(
+            "desloppify.engine.detectors.jscpd_adapter._resolve_jscpd_command",
+            return_value=["/usr/bin/npx", "--yes", "jscpd"],
+        ), patch(
+            "desloppify.engine.detectors.jscpd_adapter._run_jscpd_command",
+        ), patch("tempfile.TemporaryDirectory") as mock_td:
             mock_td.return_value.__enter__.return_value = str(tmp_path)
             mock_td.return_value.__exit__.return_value = None
             result = detect_with_jscpd(tmp_path)
@@ -662,7 +747,13 @@ class TestJscpdAdapter:
             assert "**/node_modules/**" in ignore_value
             return MagicMock(returncode=0, stdout="", stderr="")
 
-        with patch("subprocess.run", side_effect=_fake_run), patch(
+        with patch(
+            "desloppify.engine.detectors.jscpd_adapter._resolve_jscpd_command",
+            return_value=["/usr/bin/npx", "--yes", "jscpd"],
+        ), patch(
+            "desloppify.engine.detectors.jscpd_adapter._run_jscpd_command",
+            side_effect=_fake_run,
+        ), patch(
             "desloppify.engine.detectors.jscpd_adapter.collect_exclude_dirs",
             return_value=fake_dirs,
         ), patch(
@@ -782,7 +873,10 @@ class TestImportLinterAdapter:
 
     def test_returns_none_when_lint_imports_not_installed(self, tmp_path):
         self._write_config(tmp_path)
-        with patch("subprocess.run", side_effect=FileNotFoundError("lint-imports not found")):
+        with patch(
+            "desloppify.languages.python.detectors.import_linter_adapter.shutil.which",
+            return_value="/usr/bin/lint-imports",
+        ), patch("subprocess.run", side_effect=FileNotFoundError("lint-imports not found")):
             assert detect_with_import_linter(tmp_path) is None
 
     def test_returns_none_when_no_importlinter_config(self, tmp_path):
@@ -796,7 +890,10 @@ class TestImportLinterAdapter:
         mock_result.returncode = 0
         mock_result.stdout = "All contracts ok.\n"
         mock_result.stderr = ""
-        with patch("subprocess.run", return_value=mock_result):
+        with patch(
+            "desloppify.languages.python.detectors.import_linter_adapter.shutil.which",
+            return_value="/usr/bin/lint-imports",
+        ), patch("subprocess.run", return_value=mock_result):
             result = detect_with_import_linter(tmp_path)
         assert result == []
 
@@ -809,7 +906,10 @@ class TestImportLinterAdapter:
             "    foo.engine.detectors.coupling imports foo.languages.typescript\n"
         )
         mock_result.stderr = ""
-        with patch("subprocess.run", return_value=mock_result):
+        with patch(
+            "desloppify.languages.python.detectors.import_linter_adapter.shutil.which",
+            return_value="/usr/bin/lint-imports",
+        ), patch("subprocess.run", return_value=mock_result):
             result = detect_with_import_linter(tmp_path)
         assert result is not None
         assert len(result) == 1
@@ -827,7 +927,10 @@ class TestImportLinterAdapter:
             "    foo.engine.c imports foo.languages.d\n"
         )
         mock_result.stderr = ""
-        with patch("subprocess.run", return_value=mock_result):
+        with patch(
+            "desloppify.languages.python.detectors.import_linter_adapter.shutil.which",
+            return_value="/usr/bin/lint-imports",
+        ), patch("subprocess.run", return_value=mock_result):
             result = detect_with_import_linter(tmp_path)
         assert result is not None
         assert len(result) == 2
@@ -837,6 +940,9 @@ class TestImportLinterAdapter:
     def test_returns_none_on_timeout(self, tmp_path):
         self._write_config(tmp_path)
         with patch(
+            "desloppify.languages.python.detectors.import_linter_adapter.shutil.which",
+            return_value="/usr/bin/lint-imports",
+        ), patch(
             "subprocess.run", side_effect=subprocess.TimeoutExpired("lint-imports", 60)
         ):
             assert detect_with_import_linter(tmp_path) is None
@@ -904,5 +1010,3 @@ class TestCollectExcludeDirs:
             result = collect_exclude_dirs(tmp_path)
         node_entries = [p for p in result if p.endswith("/node_modules")]
         assert len(node_entries) == 1
-
-

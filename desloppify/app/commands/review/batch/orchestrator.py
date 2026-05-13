@@ -10,17 +10,14 @@ from pathlib import Path
 from typing import cast
 
 from desloppify.app.commands.helpers.query import write_query_best_effort
-from desloppify.base.coercions import coerce_positive_int
 from desloppify.base.discovery.file_paths import safe_write_text
 from desloppify.base.exception_sets import CommandError, PacketValidationError
 from desloppify.base.output.terminal import colorize, log
 from desloppify.base.search.query_paths import query_file_path
-import desloppify.intelligence.narrative.core as narrative_mod
 from desloppify.intelligence.review.feedback_contract import (
     max_batch_issues_for_dimension_count,
 )
 from desloppify.intelligence.review.prepare import (
-    HolisticReviewPrepareOptions,
     prepare_holistic_review,
 )
 
@@ -33,7 +30,7 @@ from ..packet.build import (
     prepared_packet_contract,
     resolve_review_packet_context,
 )
-from ..packet.policy import coerce_review_batch_file_limit, redacted_review_config
+from ..packet.policy import redacted_review_config
 from ..prompt_sections import explode_to_single_dimension
 from ..runner_failures import print_failures, print_failures_and_raise
 from ..runner_packets import (
@@ -45,12 +42,14 @@ from ..runner_packets import (
     write_packet_snapshot,
 )
 from ..runner_parallel import BatchExecutionOptions, collect_batch_results, execute_batches
-from ..runner_process import (
+from desloppify.app.commands.runner.codex_batch import (
     CodexBatchRunnerDeps,
     FollowupScanDeps,
     run_codex_batch,
     run_followup_scan,
 )
+from ..runner_opencode import run_opencode_batch
+from ..runner_rovodev import run_rovodev_batch
 from ..runtime.setup import setup_lang_concrete as _setup_lang
 from ..runtime_paths import (
     blind_packet_path as _blind_packet_path,
@@ -82,6 +81,22 @@ from .execution_results import (
 )
 
 FOLLOWUP_SCAN_TIMEOUT_SECONDS = 45 * 60
+
+
+def _select_batch_runner(runner: str):
+    """Return the per-batch run function matching the requested runner.
+
+    Falls back to ``run_codex_batch`` for unknown runner strings; the
+    caller has already validated the runner via ``validate_runner`` by
+    the time the dispatch helper is reached during normal flows.
+    """
+    normalized = (runner or "").strip().lower()
+    if normalized == "opencode":
+        return run_opencode_batch
+    if normalized == "rovodev":
+        return run_rovodev_batch
+    return run_codex_batch
+
 _PREPARED_PACKET_CONTRACT_KEY = "prepared_packet_contract"
 ABSTRACTION_SUB_AXES = (
     "abstraction_leverage",
@@ -108,24 +123,20 @@ def _batch_live_log_interval_seconds(heartbeat_seconds: float) -> float:
     return max(1.0, min(heartbeat_seconds, 10.0))
 
 
-def _prompt_fn_with_policy(*, policy_block: str, **kwargs):
-    """Render one batch prompt with the active queue policy block."""
-    return render_batch_prompt(**kwargs, policy_block=policy_block)
+def _build_batch_run_deps(*, args, policy, project_root: Path) -> review_batches_mod.BatchRunDeps:
+    """Build the dependency bundle used by prepare/execute/import phases."""
+    from desloppify.engine.plan_state import load_policy_result, render_policy_block
 
-
-def _selected_batch_indexes_for_args(args, *, batch_count: int) -> list[int]:
-    """Resolve the subset of investigation batches selected by CLI args."""
-    return selected_batch_indexes(
-        raw_selection=getattr(args, "only_batches", None),
-        batch_count=batch_count,
-        parse_fn=parse_batch_selection,
-        colorize_fn=colorize,
-    )
-
-
-def _build_codex_batch_runner_deps(policy) -> CodexBatchRunnerDeps:
-    """Build shared subprocess deps for one local codex batch run."""
-    return CodexBatchRunnerDeps(
+    policy_result = load_policy_result()
+    policy_block = render_policy_block(policy_result.policy)
+    if not policy_result.ok:
+        print(
+            colorize(
+                f"  Warning: ignoring malformed project policy ({policy_result.message or 'unknown error'}).",
+                "yellow",
+            )
+        )
+    codex_batch_deps = CodexBatchRunnerDeps(
         timeout_seconds=policy.batch_timeout_seconds,
         subprocess_run=subprocess.run,
         timeout_error=subprocess.TimeoutExpired,
@@ -139,11 +150,7 @@ def _build_codex_batch_runner_deps(policy) -> CodexBatchRunnerDeps:
         max_retries=policy.batch_max_retries,
         retry_backoff_seconds=policy.batch_retry_backoff_seconds,
     )
-
-
-def _build_followup_scan_deps(*, project_root: Path) -> FollowupScanDeps:
-    """Build follow-up scan deps for one post-import scan."""
-    return FollowupScanDeps(
+    followup_scan_deps = FollowupScanDeps(
         project_root=project_root,
         timeout_seconds=FOLLOWUP_SCAN_TIMEOUT_SECONDS,
         python_executable=sys.executable,
@@ -151,49 +158,28 @@ def _build_followup_scan_deps(*, project_root: Path) -> FollowupScanDeps:
         timeout_error=subprocess.TimeoutExpired,
         colorize_fn=colorize,
     )
-
-
-def _run_followup_scan_with_deps(
-    *,
-    lang_name,
-    scan_path,
-    deps: FollowupScanDeps,
-) -> int:
-    """Run a post-import scan with prebuilt scan deps."""
-    return run_followup_scan(
-        lang_name=lang_name,
-        scan_path=scan_path,
-        deps=deps,
-    )
-
-
-def _build_batch_run_deps(*, policy, project_root: Path) -> review_batches_mod.BatchRunDeps:
-    """Build the dependency bundle used by prepare/execute/import phases."""
-    from desloppify.engine.plan_state import load_policy_result, render_policy_block
-
-    policy_result = load_policy_result()
-    policy_block = render_policy_block(policy_result.policy)
-    if not policy_result.ok:
-        print(
-            colorize(
-                f"  Warning: ignoring malformed project policy ({policy_result.message or 'unknown error'}).",
-                "yellow",
-            )
-        )
-    codex_batch_deps = _build_codex_batch_runner_deps(policy)
-    followup_scan_deps = _build_followup_scan_deps(project_root=project_root)
     return review_batches_mod.BatchRunDeps(
         run_stamp_fn=run_stamp,
         load_or_prepare_packet_fn=_load_or_prepare_packet,
-        selected_batch_indexes_fn=_selected_batch_indexes_for_args,
-        prepare_run_artifacts_fn=partial(
-            prepare_run_artifacts,
-            build_prompt_fn=partial(_prompt_fn_with_policy, policy_block=policy_block),
+        selected_batch_indexes_fn=lambda args, batch_count: selected_batch_indexes(
+            raw_selection=getattr(args, "only_batches", None),
+            batch_count=batch_count,
+            parse_fn=parse_batch_selection,
+            colorize_fn=colorize,
+        ),
+        prepare_run_artifacts_fn=lambda request: prepare_run_artifacts(
+            stamp=request.stamp,
+            selected_indexes=request.selected_indexes,
+            batches=request.batches,
+            packet_path=request.packet_path,
+            run_root=request.run_root,
+            repo_root=request.repo_root,
+            build_prompt_fn=partial(render_batch_prompt, policy_block=policy_block),
             safe_write_text_fn=safe_write_text,
             colorize_fn=colorize,
         ),
-        run_codex_batch_fn=partial(
-            run_codex_batch,
+        run_batch_fn=partial(
+            _select_batch_runner(getattr(args, "runner", "codex")),
             deps=codex_batch_deps,
         ),
         execute_batches_fn=lambda **kwargs: execute_batches(
@@ -206,11 +192,8 @@ def _build_batch_run_deps(*, policy, project_root: Path) -> review_batches_mod.B
             progress_fn=kwargs.get("progress_fn"),
             error_log_fn=kwargs.get("error_log_fn"),
         ),
-        collect_batch_results_fn=lambda **kwargs: collect_batch_results(
-            selected_indexes=kwargs["selected_indexes"],
-            failures=kwargs["failures"],
-            output_files=kwargs["output_files"],
-            allowed_dims=kwargs["allowed_dims"],
+        collect_batch_results_fn=lambda request: collect_batch_results(
+            request=request,
             extract_payload_fn=lambda raw: extract_json_payload(raw, log_fn=log),
             normalize_result_fn=lambda payload, dims: normalize_batch_result(
                 payload,
@@ -225,7 +208,7 @@ def _build_batch_run_deps(*, policy, project_root: Path) -> review_batches_mod.B
         build_import_provenance_fn=build_batch_import_provenance,
         do_import_fn=_do_import,
         run_followup_scan_fn=partial(
-            _run_followup_scan_with_deps,
+            run_followup_scan,
             deps=followup_scan_deps,
         ),
         safe_write_text_fn=safe_write_text,
@@ -249,6 +232,7 @@ def _prepared_packet_contract_mismatch_reason(
 
     for key in (
         "path",
+        "state_path",
         "dimensions",
         "retrospective",
         "retrospective_max_issues",
@@ -308,14 +292,14 @@ def _merge_batch_results(batch_results: list[object]) -> dict[str, object]:
 
 
 def _load_or_prepare_packet(
-    args,
-    *,
-    state: dict,
-    lang,
-    config: dict,
-    stamp: str,
+    request: review_batches_mod.LoadOrPreparePacketRequest,
 ) -> tuple[dict, Path, Path]:
     """Load packet override or prepare a fresh packet snapshot."""
+    args = request.args
+    state = request.state
+    lang = request.lang
+    config = request.config
+    stamp = request.stamp
     packet_override = getattr(args, "packet", None)
     if packet_override:
         packet_path = Path(packet_override)
@@ -418,6 +402,7 @@ def do_run_batches(args, state, lang, state_file, config: dict | None = None) ->
     subagent_runs_dir = _subagent_runs_dir()
     policy = resolve_batch_run_policy(args)
     batch_deps = _build_batch_run_deps(
+        args=args,
         policy=policy,
         project_root=project_root,
     )
@@ -515,13 +500,37 @@ def do_import_run(
 
     missing = [idx + 1 for idx in selected_indexes if not output_files[idx].exists()]
     if missing:
-        raise CommandError(f"missing result files for batches: {missing}", exit_code=1)
+        if not results_dir.exists():
+            hint = (
+                f"Results directory does not exist: {results_dir}\n"
+                "  Did you run --run-batches or launch subagents to produce results first?"
+            )
+            raise CommandError(hint, exit_code=1)
+        elif len(missing) == len(selected):
+            hint = (
+                f"No result files found in {results_dir}\n"
+                "  Each subagent must write its output to results/batch-N.raw.txt.\n"
+                "  Run --run-batches first, or launch subagents on the prompts/ files manually."
+            )
+            raise CommandError(hint, exit_code=1)
+        elif allow_partial:
+            missing_set = {idx - 1 for idx in missing}
+            selected_indexes = [idx for idx in selected_indexes if idx not in missing_set]
+            output_files = {idx: output_files[idx] for idx in selected_indexes}
+        else:
+            hint = (
+                f"Missing result files in {results_dir}: batches {missing}\n"
+                "  Re-run the failed batches or use --allow-partial to import what succeeded."
+            )
+            raise CommandError(hint, exit_code=1)
 
     batch_results, failures = collect_batch_results(
-        selected_indexes=selected_indexes,
-        failures=[],
-        output_files=output_files,
-        allowed_dims=allowed_dims,
+        request=review_batches_mod.CollectBatchResultsRequest(
+            selected_indexes=selected_indexes,
+            failures=[],
+            output_files=output_files,
+            allowed_dims=allowed_dims,
+        ),
         extract_payload_fn=lambda raw: extract_json_payload(raw, log_fn=log),
         normalize_result_fn=lambda payload, dims: normalize_batch_result(
             payload,
@@ -598,7 +607,7 @@ def do_import_run(
                 lang_name=lang_name,
                 scan_path=scan_path,
                 deps=FollowupScanDeps(
-                    project_root=_runtime_project_root(),
+                    project_root=Path(state_file).parent.parent,
                     timeout_seconds=FOLLOWUP_SCAN_TIMEOUT_SECONDS,
                     python_executable=sys.executable,
                     subprocess_run=subprocess.run,

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -12,17 +11,11 @@ import pytest
 import desloppify.app.commands.helpers.lang as lang_helpers_mod
 import desloppify.cli as cli_mod
 from desloppify.app.commands.helpers.lang import resolve_lang, resolve_lang_settings
-from desloppify.app.commands.helpers.query import write_query
 from desloppify.app.commands.helpers.runtime_options import (
     LangRuntimeOptionsError,
     resolve_lang_runtime_options,
 )
-from desloppify.base.config import (
-    coerce_target_score,
-    target_strict_score_from_config,
-)
 from desloppify.cli import (
-    _apply_persisted_exclusions,
     _get_detector_names,
     _running_installed_package_from_checkout,
     _resolve_default_path,
@@ -166,6 +159,8 @@ class TestCreateParser:
         assert exc.value.code == 0
         out = capsys.readouterr().out.strip()
         assert out.startswith("desloppify")
+        assert "\nPython " in out
+        assert " at " in out
 
     def test_top_level_short_version_flag(self, parser, capsys):
         with pytest.raises(SystemExit) as exc:
@@ -173,6 +168,8 @@ class TestCreateParser:
         assert exc.value.code == 0
         out = capsys.readouterr().out.strip()
         assert out.startswith("desloppify")
+        assert "\nPython " in out
+        assert " at " in out
 
     def test_status_command(self, parser):
         args = parser.parse_args(["status"])
@@ -396,7 +393,7 @@ class TestCreateParser:
         assert args.manual_override is False
         assert args.attested_external is False
         assert args.attest is None
-        assert args.retrospective is False
+        assert args.retrospective is True
         assert args.retrospective_max_issues == 30
         assert args.retrospective_max_batch_items == 20
 
@@ -764,6 +761,19 @@ class TestResolveDefaultPath:
 
         assert args.path.endswith("src")
 
+    def test_non_review_command_honors_language_default_src_exactly(
+        self, monkeypatch, tmp_path
+    ):
+        project_root = tmp_path / "proj"
+        project_root.mkdir()
+        monkeypatch.setattr(cli_mod, "get_project_root", lambda: project_root)
+        with patch("desloppify.cli.resolve_lang") as mock_lang:
+            mock_lang.return_value = SimpleNamespace(default_src=".")
+            args = SimpleNamespace(command="scan", path=None)
+            _resolve_default_path(args)
+
+        assert args.path == str(project_root.resolve())
+
 
 class TestResolveLang:
     def test_prefers_explicit_lang(self):
@@ -866,29 +876,47 @@ class TestResolveLang:
         class DummyCfg:
             detect_markers = ["deno.json", "custom.lock"]
 
-        lang_helpers_mod._lang_config_markers.cache_clear()
-        monkeypatch.setattr("desloppify.languages.available_langs", lambda: ["dummy"])
-        monkeypatch.setattr("desloppify.languages.get_lang", lambda _name: DummyCfg())
+        monkeypatch.setattr("desloppify.languages.framework.available_langs", lambda: ["dummy"])
+        monkeypatch.setattr("desloppify.languages.framework.get_lang", lambda _name: DummyCfg())
 
         markers = lang_helpers_mod._lang_config_markers()
         assert "deno.json" in markers
         assert "custom.lock" in markers
 
-        lang_helpers_mod._lang_config_markers.cache_clear()
-
-    def test_lang_config_markers_raises_for_broken_plugin(self, monkeypatch):
-        lang_helpers_mod._lang_config_markers.cache_clear()
-        monkeypatch.setattr("desloppify.languages.available_langs", lambda: ["dummy"])
+    def test_lang_config_markers_skips_broken_plugin(self, monkeypatch):
+        monkeypatch.setattr("desloppify.languages.framework.available_langs", lambda: ["dummy"])
         monkeypatch.setattr(
-            "desloppify.languages.get_lang",
+            "desloppify.languages.framework.get_lang",
             lambda _name: (_ for _ in ()).throw(ImportError("broken plugin")),
         )
 
-        with pytest.raises(lang_helpers_mod.LangResolutionError) as exc:
-            lang_helpers_mod._lang_config_markers()
+        markers = lang_helpers_mod._lang_config_markers()
+        assert "deno.json" not in markers
+        assert "custom.lock" not in markers
 
-        assert "failed to load" in str(exc.value)
-        lang_helpers_mod._lang_config_markers.cache_clear()
+    def test_lang_config_markers_refresh_after_plugin_change(self, monkeypatch):
+        class FirstCfg:
+            detect_markers = ["deno.json"]
+
+        class SecondCfg:
+            detect_markers = ["bun.lockb"]
+
+        current_cfg = FirstCfg
+
+        monkeypatch.setattr("desloppify.languages.framework.available_langs", lambda: ["dummy"])
+        monkeypatch.setattr(
+            "desloppify.languages.framework.get_lang",
+            lambda _name: current_cfg(),
+        )
+
+        first_markers = lang_helpers_mod._lang_config_markers()
+        assert "deno.json" in first_markers
+        assert "bun.lockb" not in first_markers
+
+        current_cfg = SecondCfg
+        second_markers = lang_helpers_mod._lang_config_markers()
+        assert "bun.lockb" in second_markers
+        assert "deno.json" not in second_markers
 
     def test_resolve_detection_root_uses_plugin_marker(self, tmp_path, monkeypatch):
         cwd_root = tmp_path / "cwd_project"
@@ -909,3 +937,57 @@ class TestResolveLang:
         args = SimpleNamespace(path=str(target_src))
         resolved = lang_helpers_mod.resolve_detection_root(args)
         assert resolved == target_root
+
+
+# ===========================================================================
+# _project_root_from_state_path
+# ===========================================================================
+
+
+class TestProjectRootFromStatePath:
+    """Infer project root from an explicit --state path."""
+
+    def test_language_state_file(self, tmp_path: Path):
+        dot = tmp_path / ".desloppify"
+        dot.mkdir()
+        sf = dot / "state-python.json"
+        sf.write_text("{}")
+        from desloppify.cli import _project_root_from_state_path
+
+        assert _project_root_from_state_path(str(sf)) == tmp_path
+
+    def test_plain_state_file(self, tmp_path: Path):
+        dot = tmp_path / ".desloppify"
+        dot.mkdir()
+        sf = dot / "state.json"
+        sf.write_text("{}")
+        from desloppify.cli import _project_root_from_state_path
+
+        assert _project_root_from_state_path(str(sf)) == tmp_path
+
+    def test_none_input(self):
+        from desloppify.cli import _project_root_from_state_path
+
+        assert _project_root_from_state_path(None) is None
+
+    def test_empty_string(self):
+        from desloppify.cli import _project_root_from_state_path
+
+        assert _project_root_from_state_path("") is None
+
+    def test_non_desloppify_dir(self, tmp_path: Path):
+        sf = tmp_path / "other" / "state-python.json"
+        sf.parent.mkdir()
+        sf.write_text("{}")
+        from desloppify.cli import _project_root_from_state_path
+
+        assert _project_root_from_state_path(str(sf)) is None
+
+    def test_unexpected_filename(self, tmp_path: Path):
+        dot = tmp_path / ".desloppify"
+        dot.mkdir()
+        sf = dot / "config.json"
+        sf.write_text("{}")
+        from desloppify.cli import _project_root_from_state_path
+
+        assert _project_root_from_state_path(str(sf)) is None

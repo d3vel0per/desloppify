@@ -39,7 +39,7 @@ def _merge(batch_results: list[dict]) -> dict[str, object]:
     )
 
 
-def test_merge_penalizes_high_scores_when_severe_issues_exist():
+def test_merge_preserves_reviewer_score_when_issues_exist():
     merged = _merge(
         [
             {
@@ -67,9 +67,9 @@ def test_merge_penalizes_high_scores_when_severe_issues_exist():
             }
         ]
     )
-    assert merged["assessments"]["high_level_elegance"] == 78.1
-    assert merged["review_quality"]["issue_pressure"] == 3.4
-    assert merged["review_quality"]["dimensions_with_issues"] == 1
+    assert merged["assessments"]["high_level_elegance"] == 92.0
+    assert "issue_pressure" not in merged["review_quality"]
+    assert "dimensions_with_issues" not in merged["review_quality"]
 
 
 def test_merge_keeps_scores_without_issues():
@@ -103,55 +103,40 @@ def test_batch_prompt_requires_score_and_issue_consistency():
             "name": "high_level_elegance",
             "dimensions": ["high_level_elegance"],
             "why": "test",
-            "files_to_read": ["core.py", "scan.py"],
         },
     )
-    assert "Seed files (start here):" in prompt
-    assert "Start from the seed files" in prompt
+    assert "Explore the codebase freely" in prompt
     assert "blind packet's `system_prompt`" in prompt
     assert "Evaluate ONLY listed files and ONLY listed dimensions" not in prompt
 
 
-def test_dimension_merge_scorer_penalizes_higher_pressure():
+def test_dimension_merge_scorer_uses_floor_aware_blend():
     scorer = DimensionMergeScorer()
-    low = scorer.score_dimension(
+    result = scorer.score_dimension(
         ScoreInputs(
             weighted_mean=92.0,
             floor=90.0,
-            issue_pressure=1.0,
-            issue_count=1,
         )
     )
-    high = scorer.score_dimension(
-        ScoreInputs(
-            weighted_mean=92.0,
-            floor=90.0,
-            issue_pressure=4.08,
-            issue_count=1,
-        )
-    )
-    assert low.final_score > high.final_score
+    assert result.floor_aware == pytest.approx(91.4)
+    assert result.final_score == pytest.approx(91.4)
 
 
-def test_dimension_merge_scorer_penalizes_additional_issues():
+def test_dimension_merge_scorer_lower_floor_reduces_result():
     scorer = DimensionMergeScorer()
-    one_issue = scorer.score_dimension(
+    high_floor = scorer.score_dimension(
         ScoreInputs(
             weighted_mean=92.0,
             floor=90.0,
-            issue_pressure=2.0,
-            issue_count=1,
         )
     )
-    three_issues = scorer.score_dimension(
+    low_floor = scorer.score_dimension(
         ScoreInputs(
             weighted_mean=92.0,
-            floor=90.0,
-            issue_pressure=2.0,
-            issue_count=3,
+            floor=70.0,
         )
     )
-    assert one_issue.final_score > three_issues.final_score
+    assert high_floor.final_score > low_floor.final_score
 
 
 def test_merge_batch_results_merges_same_identifier_issues():
@@ -250,8 +235,8 @@ def test_merge_batch_results_preserves_dismissed_concerns_without_counting_them(
     assert len(issues) == 1
     assert issues[0]["concern_verdict"] == "dismissed"
     assert issues[0]["concern_fingerprint"] == "fp-1"
-    assert merged["review_quality"]["issue_pressure"] == 0.0
-    assert merged["review_quality"]["dimensions_with_issues"] == 0
+    assert "issue_pressure" not in merged["review_quality"]
+    assert "dimensions_with_issues" not in merged["review_quality"]
 
 
 def test_normalize_batch_result_rejects_low_score_without_same_dimension_issue():
@@ -271,7 +256,7 @@ def test_normalize_batch_result_rejects_low_score_without_same_dimension_issue()
                 "dimension_judgment": {
                     "logic_clarity": {
                         "strengths": ["handlers keep domain names consistent"],
-                        "issue_character": "Predicate logic drifts between equivalent paths.",
+                        "dimension_character": "Predicate logic drifts between equivalent paths.",
                         "score_rationale": (
                             "The core decision paths are understandable, but equivalent handlers "
                             "encode different branching logic and create behavioral drift. "
@@ -289,7 +274,7 @@ def test_normalize_batch_result_rejects_low_score_without_same_dimension_issue()
 
 
 def test_normalize_batch_result_accepts_low_score_with_same_dimension_issue():
-    assessments, issues, _notes, _judgment, _quality = normalize_batch_result(
+    assessments, issues, _notes, _judgment, _quality, _ctx = normalize_batch_result(
         payload={
             "assessments": {"logic_clarity": LOW_SCORE_ISSUE_THRESHOLD - 10.0},
             "dimension_notes": {
@@ -304,7 +289,7 @@ def test_normalize_batch_result_accepts_low_score_with_same_dimension_issue():
             "dimension_judgment": {
                 "logic_clarity": {
                     "strengths": ["predicate naming is mostly descriptive"],
-                    "issue_character": "Control-flow choices are easy to follow but inconsistent.",
+                    "dimension_character": "Control-flow choices are easy to follow but inconsistent.",
                     "score_rationale": (
                         "Branch structure is readable in isolation, yet equivalent handlers "
                         "use incompatible predicate logic that undermines coherence. "
@@ -335,7 +320,7 @@ def test_normalize_batch_result_accepts_low_score_with_same_dimension_issue():
 
 
 def test_normalize_batch_result_accepts_dismissed_concern_entries() -> None:
-    assessments, issues, _notes, _judgment, _quality = normalize_batch_result(
+    assessments, issues, _notes, _judgment, _quality, _ctx = normalize_batch_result(
         payload={
             "assessments": {"logic_clarity": 80.0},
             "dimension_notes": {
@@ -350,7 +335,7 @@ def test_normalize_batch_result_accepts_dismissed_concern_entries() -> None:
             "dimension_judgment": {
                 "logic_clarity": {
                     "strengths": ["the reviewer checked the signal and explained the outcome"],
-                    "issue_character": "Most concerns are real, but some detector signals are intentionally acceptable seams.",
+                    "dimension_character": "Most concerns are real, but some detector signals are intentionally acceptable seams.",
                     "score_rationale": (
                         "The code remains understandable, and the review includes explicit adjudication "
                         "of detector concerns instead of silently dropping them. That keeps the score "
@@ -389,7 +374,7 @@ def test_normalize_batch_result_accepts_dismissed_concern_entries() -> None:
 
 
 def test_normalize_batch_result_accepts_legacy_findings_alias():
-    assessments, issues, _notes, _judgment, _quality = normalize_batch_result(
+    assessments, issues, _notes, _judgment, _quality, _ctx = normalize_batch_result(
         payload={
             "assessments": {"logic_clarity": 80.0},
             "dimension_notes": {
@@ -404,7 +389,7 @@ def test_normalize_batch_result_accepts_legacy_findings_alias():
             "dimension_judgment": {
                 "logic_clarity": {
                     "strengths": ["legacy payload shape is still parseable"],
-                    "issue_character": "The contract is clear but legacy paths increase ambiguity.",
+                    "dimension_character": "The contract is clear but legacy paths increase ambiguity.",
                     "score_rationale": (
                         "The importer retains strong structural expectations, but alias handling "
                         "adds historical complexity that can obscure canonical usage. "
@@ -487,7 +472,7 @@ def test_normalize_batch_result_rejects_incomplete_dimension_judgment_entry():
                 "dimension_judgment": {
                     "logic_clarity": {
                         "strengths": ["handler structure is predictable"],
-                        "issue_character": "some divergence exists",
+                        "dimension_character": "some divergence exists",
                     }
                 },
                 "issues": [
@@ -512,7 +497,7 @@ def test_normalize_batch_result_rejects_incomplete_dimension_judgment_entry():
 
 
 def test_normalize_batch_result_accepts_legacy_unreported_risk_key():
-    _assessments, _issues, notes, _judgment, _quality = normalize_batch_result(
+    _assessments, _issues, notes, _judgment, _quality, _ctx = normalize_batch_result(
         payload={
             "assessments": {"logic_clarity": 90.0},
             "dimension_notes": {
@@ -527,7 +512,7 @@ def test_normalize_batch_result_accepts_legacy_unreported_risk_key():
             "dimension_judgment": {
                 "logic_clarity": {
                     "strengths": ["legacy and canonical fields are reconciled"],
-                    "issue_character": "Compatibility handling is explicit but adds branching cost.",
+                    "dimension_character": "Compatibility handling is explicit but adds branching cost.",
                     "score_rationale": (
                         "Normalization logic remains understandable because compatibility keys are "
                         "handled in one place, but each legacy path increases cognitive load. "
@@ -557,6 +542,74 @@ def test_normalize_batch_result_accepts_legacy_unreported_risk_key():
         notes["logic_clarity"]["issues_preventing_higher_score"]
         == "legacy note still provided"
     )
+
+
+def test_normalize_batch_result_normalizes_context_updates() -> None:
+    _assessments, _issues, _notes, _judgment, _quality, context_updates = normalize_batch_result(
+        {
+            "assessments": {"logic_clarity": 72},
+            "dimension_notes": {
+                "logic_clarity": {
+                    "evidence": ["context update normalization"],
+                    "impact_scope": "module",
+                    "fix_scope": "single_edit",
+                }
+            },
+            "dimension_judgment": {
+                "logic_clarity": {
+                    "strengths": ["keeps valid updates"],
+                    "dimension_character": "context updates are accepted when structured",
+                    "score_rationale": (
+                        "The payload should preserve valid additions and header-based mutations "
+                        "while dropping malformed entries."
+                    ),
+                }
+            },
+            "issues": [
+                {
+                    "dimension": "logic_clarity",
+                    "identifier": "context_update_path",
+                    "summary": "Normalize context updates",
+                    "related_files": ["src/a.ts"],
+                    "evidence": ["context_updates payload included"],
+                    "suggestion": "keep only valid context update entries",
+                    "confidence": "medium",
+                    "impact_scope": "module",
+                    "fix_scope": "single_edit",
+                }
+            ],
+            "context_updates": {
+                "logic_clarity": {
+                    "add": [
+                        {"header": "  Useful header  ", "description": "  Useful description  "},
+                        {"header": "", "description": "ignored"},
+                    ],
+                    "remove": [" stale header ", "", 123],
+                    "settle": ["confirmed"],
+                    "unsettle": [" revisit "],
+                },
+                "unknown_dim": {"add": [{"header": "skip", "description": "skip"}]},
+            },
+        },
+        allowed_dims={"logic_clarity"},
+        max_batch_issues=max_batch_issues_for_dimension_count(1),
+        abstraction_sub_axes=_ABSTRACTION_SUB_AXES,
+    )
+
+    assert context_updates == {
+        "logic_clarity": {
+            "add": [
+                {
+                    "header": "Useful header",
+                    "description": "Useful description",
+                    "settled": False,
+                }
+            ],
+            "remove": ["stale header"],
+            "settle": ["confirmed"],
+            "unsettle": ["revisit"],
+        }
+    }
 
 
 # --- _percentile_floor tests ---
@@ -605,10 +658,7 @@ def test_merge_scores_uses_percentile_floor_not_absolute_min():
     # Scenario: one small bad file (score=30, weight=0.3) and one
     # large good file (score=90, weight=9.7).
     score_buckets = {dim: [(30.0, 0.3), (90.0, 9.7)]}
-    # score_raw_by_dim is no longer used for floor, but pass it for API compat.
-    score_raw_by_dim = {dim: [30.0, 90.0]}
-
-    result = scorer.merge_scores(score_buckets, score_raw_by_dim, {}, {})
+    result = scorer.merge_scores(score_buckets)
     # Old min()-based floor would be 30.0.
     # New percentile floor: threshold = 10.0 * 0.1 = 1.0
     #   sorted: (30, 0.3) -> acc 0.3, (90, 9.7) -> acc 10.0 >= 1.0
@@ -628,17 +678,11 @@ def test_merge_scores_bad_file_cannot_game_by_merging():
     # Before gaming: two separate files.
     separate = scorer.merge_scores(
         {dim: [(40.0, 3.0), (90.0, 7.0)]},
-        {dim: [40.0, 90.0]},
-        {},
-        {},
     )
 
     # After gaming: bad code merged into the good file (same total weight).
     merged_single = scorer.merge_scores(
         {dim: [(75.0, 10.0)]},
-        {dim: [75.0]},
-        {},
-        {},
     )
 
     # The separate-files score should still reflect the bad code penalty.

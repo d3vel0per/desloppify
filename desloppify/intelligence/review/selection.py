@@ -27,7 +27,7 @@ from desloppify.intelligence.review.selection_cache import (
     count_stale,
     get_file_issues,
 )
-from desloppify.languages import get_lang
+from desloppify.languages.framework import get_lang
 
 logger = logging.getLogger(__name__)
 
@@ -149,7 +149,7 @@ def _compute_review_priority(filepath: str, lang, state: dict) -> int:
             score += ic * 10
 
     # Already has programmatic issues (compound value — review will be richer)
-    issues = state.get("issues", {})
+    issues = (state.get("work_items") or state.get("issues", {}))
     n_issues = sum(
         1 for f in issues.values() if f.get("file") == rpath and f["status"] == "open"
     )

@@ -10,6 +10,9 @@ from desloppify.app.commands.plan.triage.validation.core import (
     _validate_reflect_issue_accounting,
 )
 from desloppify.app.commands.plan.triage.runner import codex_runner
+from desloppify.app.commands.plan.triage.runner.orchestrator_codex_pipeline_execution import (
+    build_reflect_repair_prompt,
+)
 from desloppify.app.commands.plan.triage.runner.stage_prompts import build_stage_prompt
 from desloppify.app.commands.plan.triage.runner.stage_validation import (
     build_auto_attestation,
@@ -32,9 +35,9 @@ def _make_triage_input(n_issues: int = 5) -> TriageInput:
             "detail": {"dimension": f"dim_{i % 3}", "suggestion": "Fix it"},
         }
     return TriageInput(
-        open_issues=issues,
-        mechanical_issues={},
-        existing_epics={},
+        review_issues=issues,
+        objective_backlog_issues={},
+        existing_clusters={},
         dimension_scores={"dim_0": {"score": 70, "strict": 65, "failing": 2}},
         new_since_last=set(),
         resolved_since_last=set(),
@@ -62,7 +65,7 @@ def test_build_reflect_prompt_includes_prior(tmp_path: Path) -> None:
     prompt = build_stage_prompt("reflect", si, prior, repo_root=tmp_path)
     assert "REFLECT" in prompt
     assert "My observation report" in prompt
-    assert "## Required Issue Hashes" in prompt
+    assert "## Required Issue Tokens" in prompt
     assert "## Coverage Ledger Template" in prompt
     assert "-> TODO" in prompt
     assert "exactly once" in prompt
@@ -88,6 +91,33 @@ def test_build_organize_prompt_uses_compact_issue_summary_and_relevant_prior_rep
     assert "### OBSERVE Report" not in prompt
     assert "## Issue Summary" in prompt
     assert "## Issue Data" not in prompt
+
+
+def test_build_organize_prompt_carries_observe_file_evidence_forward(tmp_path: Path) -> None:
+    si = _make_triage_input()
+    prior = {"reflect": "Cluster blueprint goes here."}
+    prompt = build_stage_prompt(
+        "organize",
+        si,
+        prior,
+        repo_root=tmp_path,
+        stages_data={
+            "observe": {
+                "assessments": [
+                    {
+                        "hash": "abcd0000",
+                        "verdict": "genuine",
+                        "verdict_reasoning": "Shared files line up around the same module seam.",
+                        "files_read": ["src/foo0.ts", "src/shared.ts"],
+                        "recommendation": "Cluster these around the shared module edit.",
+                    }
+                ]
+            }
+        },
+    )
+    assert "### OBSERVE-EVIDENCE Report" in prompt
+    assert "files_read: src/foo0.ts, src/shared.ts" in prompt
+    assert "Shared files line up around the same module seam." in prompt
 
 
 def test_build_reflect_prompt_output_only_for_codex_runner(tmp_path: Path) -> None:
@@ -161,8 +191,8 @@ def test_validate_reflect_issue_accounting_handles_short_id_collisions() -> None
     }
     report = """
 ## Coverage Ledger
-- review_packet_ownership_split -> cluster "review-packet-lifecycle-ownership"
-- review_packet_ownership_split -> cluster "review-packet-lifecycle-ownership"
+- review::src/a.py::cross_module_architecture::review_packet_ownership_split -> cluster "review-packet-lifecycle-ownership"
+- review::src/b.py::high_level_elegance::review_packet_ownership_split -> cluster "review-packet-lifecycle-ownership"
 
 ## Cluster Blueprint
 Cluster "review-packet-lifecycle-ownership" owns packet lifecycle policy.
@@ -175,6 +205,102 @@ Cluster "review-packet-lifecycle-ownership" owns packet lifecycle policy.
     assert cited == valid_ids
     assert missing == []
     assert duplicates == []
+
+
+def test_validate_reflect_issue_accounting_rejects_ambiguous_short_id_collisions() -> None:
+    valid_ids = {
+        "review::src/a.py::cross_module_architecture::review_packet_ownership_split",
+        "review::src/b.py::high_level_elegance::review_packet_ownership_split",
+    }
+    report = """
+## Coverage Ledger
+- review_packet_ownership_split -> cluster "review-packet-lifecycle-ownership"
+- review_packet_ownership_split -> cluster "review-packet-lifecycle-ownership"
+"""
+    ok, cited, missing, duplicates = _validate_reflect_issue_accounting(
+        report=report,
+        valid_ids=valid_ids,
+    )
+    assert ok is False
+    assert cited == set()
+    assert missing == sorted(valid_ids)
+    assert duplicates == []
+
+
+def test_build_reflect_prompt_uses_full_ids_for_colliding_short_ids(tmp_path: Path) -> None:
+    issues = {
+        "review::src/a.py::cross_module_architecture::review_packet_ownership_split": {
+            "status": "open",
+            "detector": "review",
+            "file": "src/a.py",
+            "summary": "Issue A summary",
+            "detail": {"dimension": "cross_module_architecture", "suggestion": "Fix it"},
+        },
+        "review::src/b.py::high_level_elegance::review_packet_ownership_split": {
+            "status": "open",
+            "detector": "review",
+            "file": "src/b.py",
+            "summary": "Issue B summary",
+            "detail": {"dimension": "high_level_elegance", "suggestion": "Fix it"},
+        },
+    }
+    si = TriageInput(
+        review_issues=issues,
+        objective_backlog_issues={},
+        existing_clusters={},
+        dimension_scores={},
+        new_since_last=set(),
+        resolved_since_last=set(),
+        previously_dismissed=[],
+        triage_version=1,
+        resolved_issues={},
+        completed_clusters=[],
+    )
+
+    prompt = build_stage_prompt("reflect", si, {"observe": "obs"}, repo_root=tmp_path)
+
+    assert "## Required Issue Tokens" in prompt
+    assert (
+        "- review::src/a.py::cross_module_architecture::review_packet_ownership_split -> TODO"
+        in prompt
+    )
+    assert (
+        "- review::src/b.py::high_level_elegance::review_packet_ownership_split -> TODO"
+        in prompt
+    )
+
+
+def test_build_reflect_repair_prompt_uses_full_missing_id_for_colliding_short_ids(
+    tmp_path: Path,
+) -> None:
+    issue_a = "review::src/a.py::cross_module_architecture::same_token"
+    issue_b = "review::src/b.py::high_level_elegance::same_token"
+    triage_input = TriageInput(
+        review_issues={issue_a: {"status": "open"}, issue_b: {"status": "open"}},
+        objective_backlog_issues={},
+        existing_clusters={},
+        dimension_scores={},
+        new_since_last=set(),
+        resolved_since_last=set(),
+        previously_dismissed=[],
+        triage_version=1,
+        resolved_issues={},
+        completed_clusters=[],
+    )
+
+    prompt = build_reflect_repair_prompt(
+        triage_input=triage_input,
+        prior_reports={},
+        repo_root=tmp_path,
+        cli_command="desloppify",
+        original_report="old report",
+        missing_ids=[issue_a],
+        duplicate_ids=[],
+        build_stage_prompt_fn=lambda *_a, **_k: "base prompt",
+    )
+
+    assert f"Missing tokens: {issue_a}" in prompt
+    assert "Missing tokens: same_token" not in prompt
 
 
 def test_build_organize_prompt(tmp_path: Path) -> None:
@@ -232,9 +358,17 @@ def test_build_organize_prompt_output_only_omits_mutating_cli_instructions(tmp_p
 
 def _plan_with_stages(**kwargs: dict) -> dict:
     """Create a plan with triage stages."""
+    stages = dict(kwargs)
+    if stages and "strategize" not in stages:
+        stages["strategize"] = {
+            "report": "{}",
+            "timestamp": "2026-03-10T00:00:00Z",
+            "confirmed_at": "2026-03-10T00:00:00Z",
+            "confirmed_text": "auto-confirmed",
+        }
     return {
         "epic_triage_meta": {
-            "triage_stages": kwargs,
+            "triage_stages": stages,
         },
         "clusters": {},
         "queue_order": [],
@@ -362,6 +496,101 @@ def test_validate_enrich_vague_detail(tmp_path: Path) -> None:
     ok, msg = validate_stage("enrich", plan, {}, tmp_path)
     assert not ok
     assert "vague" in msg
+
+
+def test_validate_enrich_ignores_out_of_scope_clusters_for_frozen_triage(tmp_path: Path) -> None:
+    """Runner enrich validation should only inspect clusters tied to the active triage session."""
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "current.ts").write_text("export {}")
+    plan = _plan_with_stages(enrich={"report": "x" * 150})
+    plan["epic_triage_meta"]["active_triage_issue_ids"] = ["review::current::issue"]
+    plan["clusters"] = {
+        "current": {
+            "issue_ids": ["review::current::issue"],
+            "description": "current batch",
+            "action_steps": [
+                {
+                    "title": "fix current",
+                    "detail": "Update src/current.ts to simplify the active path and remove duplication. " + "x" * 30,
+                    "effort": "small",
+                    "issue_refs": ["review::current::issue"],
+                }
+            ],
+        },
+        "legacy": {
+            "issue_ids": ["review::legacy::issue"],
+            "description": "old batch",
+            "action_steps": [
+                {
+                    "title": "old vague step",
+                    "detail": "",
+                    "effort": "small",
+                }
+            ],
+        },
+    }
+    state = {
+        "issues": {
+            "review::current::issue": {"status": "open", "detector": "review"},
+            "review::legacy::issue": {"status": "open", "detector": "review"},
+        }
+    }
+    ok, msg = validate_stage("enrich", plan, state, tmp_path)
+    assert ok, msg
+
+
+def test_validate_sense_check_ignores_out_of_scope_clusters_for_frozen_triage(tmp_path: Path) -> None:
+    """Decision-ledger coverage should only include live targets from the active triage session."""
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "current.ts").write_text("export {}")
+    plan = _plan_with_stages(
+        **{
+            "sense-check": {
+                "report": "\n".join(
+                    [
+                        "Verified src/current.ts lines 1-10: the active cluster is concrete, safe, and removes duplication without adding indirection. " + "x" * 20,
+                        "## Decision Ledger",
+                        "- current -> keep",
+                    ]
+                )
+            }
+        }
+    )
+    plan["epic_triage_meta"]["active_triage_issue_ids"] = ["review::current::issue"]
+    plan["clusters"] = {
+        "current": {
+            "issue_ids": ["review::current::issue"],
+            "description": "current batch",
+            "action_steps": [
+                {
+                    "title": "fix current",
+                    "detail": "Update src/current.ts to simplify the active path and remove duplication. " + "x" * 30,
+                    "effort": "small",
+                    "issue_refs": ["review::current::issue"],
+                }
+            ],
+        },
+        "legacy": {
+            "issue_ids": ["review::legacy::issue"],
+            "description": "old batch",
+            "action_steps": [
+                {
+                    "title": "old valid step",
+                    "detail": "Update src/legacy.ts to simplify the old path and remove duplication. " + "x" * 30,
+                    "effort": "small",
+                    "issue_refs": ["review::legacy::issue"],
+                }
+            ],
+        },
+    }
+    state = {
+        "issues": {
+            "review::current::issue": {"status": "open", "detector": "review"},
+            "review::legacy::issue": {"status": "open", "detector": "review"},
+        }
+    }
+    ok, msg = validate_stage("sense-check", plan, state, tmp_path)
+    assert ok, msg
 
 
 # ---------- Underspecified steps (AND→OR fix) ----------
@@ -526,6 +755,7 @@ def test_validate_completion_self_dependency(tmp_path: Path) -> None:
         organize={"report": "x" * 150, "confirmed_at": "t"},
         enrich={"report": "x" * 150, "confirmed_at": "t"},
         **{"sense-check": {"report": "x" * 150, "confirmed_at": "t"}},
+        **{"value-check": {"report": "x" * 150, "confirmed_at": "t"}},
     )
     plan["clusters"] = {
         "self-dep": {
@@ -547,6 +777,7 @@ def test_validate_completion_surfaces_all_trivial_cluster_advisory(tmp_path: Pat
         organize={"report": "x" * 150, "confirmed_at": "t"},
         enrich={"report": "x" * 150, "confirmed_at": "t"},
         **{"sense-check": {"report": "x" * 150, "confirmed_at": "t"}},
+        **{"value-check": {"report": "x" * 150, "confirmed_at": "t"}},
     )
     plan["clusters"] = {
         "all-trivial": {
@@ -579,10 +810,58 @@ def test_validate_completion_allows_zero_issue_noop(tmp_path: Path) -> None:
         organize={"report": "x" * 150, "confirmed_at": "t"},
         enrich={"report": "x" * 150, "confirmed_at": "t"},
         **{"sense-check": {"report": "x" * 150, "confirmed_at": "t"}},
+        **{"value-check": {"report": "x" * 150, "confirmed_at": "t"}},
     )
     ok, msg = validate_completion(plan, {"issues": {}}, tmp_path)
     assert ok
     assert msg == ""
+
+
+def test_validate_completion_ignores_out_of_scope_clusters_for_frozen_triage(tmp_path: Path) -> None:
+    """Completion should only validate clusters tied to the frozen triage issue set."""
+    plan = _plan_with_stages(
+        observe={"report": "x" * 150, "confirmed_at": "t"},
+        reflect={"report": "x" * 150, "confirmed_at": "t"},
+        organize={"report": "x" * 150, "confirmed_at": "t"},
+        enrich={"report": "x" * 150, "confirmed_at": "t"},
+        **{"sense-check": {"report": "x" * 150, "confirmed_at": "t"}},
+        **{"value-check": {"report": "x" * 150, "confirmed_at": "t"}},
+    )
+    plan["epic_triage_meta"]["active_triage_issue_ids"] = ["review::current::issue"]
+    plan["clusters"] = {
+        "current": {
+            "issue_ids": ["review::current::issue"],
+            "description": "current batch",
+            "action_steps": [
+                {
+                    "title": "fix current",
+                    "detail": "Update src/current.ts to simplify the active path and remove duplication. " + "x" * 30,
+                    "effort": "small",
+                    "issue_refs": ["review::current::issue"],
+                }
+            ],
+        },
+        "legacy-self-dep": {
+            "issue_ids": ["review::legacy::issue"],
+            "description": "old batch",
+            "action_steps": [
+                {
+                    "title": "old step",
+                    "detail": "",
+                    "effort": "small",
+                }
+            ],
+            "depends_on_clusters": ["legacy-self-dep"],
+        },
+    }
+    state = {
+        "issues": {
+            "review::current::issue": {"status": "open", "detector": "review"},
+            "review::legacy::issue": {"status": "open", "detector": "review"},
+        }
+    }
+    ok, msg = validate_completion(plan, state, tmp_path)
+    assert ok, msg
 
 
 def test_validate_stage_organize_allows_zero_issue_noop(tmp_path: Path) -> None:
@@ -635,6 +914,8 @@ def test_sense_check_prompt_includes_cluster_data(tmp_path: Path) -> None:
     assert str(tmp_path) in prompt
     assert "LINE NUMBERS" in prompt
     assert "STALENESS" in prompt
+    assert "ONLY reference file paths that already exist on disk" in prompt
+    assert "do NOT invent a future filename" in prompt
 
 
 def test_sense_check_structure_prompt_includes_clusters(tmp_path: Path) -> None:
@@ -664,6 +945,7 @@ def test_sense_check_structure_prompt_includes_clusters(tmp_path: Path) -> None:
     assert "depends_on: cluster-a" in prompt
     assert "SHARED FILES" in prompt
     assert "CIRCULAR DEPS" in prompt
+    assert "Do NOT add cascade steps that point at speculative future files" in prompt
 
 
 # ---------- Sense-check validation ----------
@@ -695,7 +977,18 @@ def test_sense_check_validation_ok(tmp_path: Path) -> None:
     """Sense-check passes when report is long enough and all enrich checks pass."""
     (tmp_path / "src").mkdir()
     (tmp_path / "src" / "foo.ts").write_text("export {}")
-    plan = _plan_with_stages(**{"sense-check": {"report": "Verified test-cluster steps: src/foo.ts lines 10-20 match description. Effort tags accurate. " + "x" * 60}})
+    plan = _plan_with_stages(
+        **{
+            "sense-check": {
+                "report": (
+                    "## Decision Ledger\n"
+                    "- test-cluster -> keep\n\n"
+                    "Verified test-cluster steps: src/foo.ts lines 10-20 match description. "
+                    "Effort tags accurate. " + "x" * 60
+                )
+            }
+        }
+    )
     plan["clusters"] = {
         "test-cluster": {
             "issue_ids": ["review::a::b"],
@@ -712,6 +1005,47 @@ def test_sense_check_validation_ok(tmp_path: Path) -> None:
     }
     ok, msg = validate_stage("sense-check", plan, {}, tmp_path)
     assert ok
+
+
+def test_sense_check_validation_uses_frozen_value_targets(tmp_path: Path) -> None:
+    """Validation should accept decision-ledger targets captured before value-pass pruning."""
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "foo.ts").write_text("export {}")
+    plan = _plan_with_stages(
+        **{
+            "sense-check": {
+                "report": (
+                    "## Decision Ledger\n"
+                    "- kept-cluster -> keep\n"
+                    "- pruned-cluster -> skip\n"
+                    "- review::.::holistic::cross_module_architecture::private_framework_boundary_still_leaks -> skip\n\n"
+                    "Verified kept-cluster in src/foo.ts lines 1-10 and recorded why the pruned targets were removed during the value pass. "
+                    + "x" * 80
+                ),
+                "value_targets": [
+                    "kept-cluster",
+                    "pruned-cluster",
+                    "review::.::holistic::cross_module_architecture::private_framework_boundary_still_leaks",
+                ],
+            }
+        }
+    )
+    plan["clusters"] = {
+        "kept-cluster": {
+            "issue_ids": ["review::a::b"],
+            "description": "active",
+            "action_steps": [
+                {
+                    "title": "fix",
+                    "detail": "Update src/foo.ts to simplify the active path and remove duplication. " + "x" * 40,
+                    "effort": "small",
+                    "issue_refs": ["review::a::b"],
+                }
+            ],
+        }
+    }
+    ok, msg = validate_stage("sense-check", plan, {}, tmp_path)
+    assert ok, msg
 
 
 def test_sense_check_stage_in_pipeline_order() -> None:

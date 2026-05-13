@@ -14,6 +14,7 @@ from .enrich_checks import (
     _steps_without_effort,
     _underspecified_steps,
 )
+from ..review_coverage import cluster_issue_ids
 
 Severity = Literal["failure", "warning"]
 
@@ -71,6 +72,34 @@ def _append_issue(
     )
 
 
+def _active_cluster_names(plan: dict, triage_issue_ids: set[str]) -> set[str]:
+    """Return cluster names that overlap with the current triage cycle's issue IDs."""
+    return {
+        name
+        for name, cluster in plan.get("clusters", {}).items()
+        if not cluster_issue_ids(cluster)
+        or set(cluster_issue_ids(cluster)) & triage_issue_ids
+    }
+
+
+def _scoped_plan(plan: dict, triage_issue_ids: set[str] | None) -> dict:
+    """Narrow plan to only clusters relevant to the current triage cycle.
+
+    Returns the original plan unchanged when no triage scoping is needed.
+    """
+    if not triage_issue_ids:
+        return plan
+    active = _active_cluster_names(plan, triage_issue_ids)
+    return {
+        **plan,
+        "clusters": {
+            name: cluster
+            for name, cluster in plan.get("clusters", {}).items()
+            if name in active
+        },
+    }
+
+
 def evaluate_enrich_quality(
     plan: dict,
     repo_root: Path,
@@ -81,8 +110,11 @@ def evaluate_enrich_quality(
     include_missing_issue_refs: bool,
     include_vague_detail: bool,
     stale_issue_refs_severity: Severity | None,
+    triage_issue_ids: set[str] | None = None,
 ) -> EnrichQualityReport:
     """Evaluate executor-readiness checks for enrich-level stage data."""
+    plan = _scoped_plan(plan, triage_issue_ids)
+
     failures: list[EnrichQualityIssue] = []
     warnings: list[EnrichQualityIssue] = []
     sink = {"failure": failures, "warning": warnings}

@@ -9,6 +9,7 @@ from typing import Any
 from desloppify.intelligence.review._context.models import HolisticContext
 from desloppify.intelligence.review._prepare.helpers import HOLISTIC_WORKFLOW
 
+from .prepare_holistic_batches import HolisticBatchAssemblyDependencies
 from .prepare_holistic_payload_parts import (
     _attach_issue_history_context,
     _build_selected_prompts,
@@ -16,7 +17,6 @@ from .prepare_holistic_payload_parts import (
 from .prepare_holistic_scope import (
     collect_allowed_review_files,
     file_in_allowed_scope,
-    filter_batches_to_file_scope,
 )
 
 
@@ -92,13 +92,9 @@ class HolisticPrepareDependencies:
     load_dimensions_for_lang_fn: object
     resolve_dimensions_fn: object
     get_lang_guidance_fn: object
-    build_investigation_batches_fn: object
-    batch_concerns_fn: object
-    filter_batches_to_dimensions_fn: object
-    append_full_sweep_batch_fn: object
+    assemble_holistic_batches_fn: object
+    holistic_batch_deps: HolisticBatchAssemblyDependencies
     serialize_context_fn: object
-    log_best_effort_failure_fn: object
-    logger: object
 
 
 def _resolve_dimension_context(
@@ -133,55 +129,6 @@ def _resolve_dimension_context(
     )
 
 
-def _append_concerns_batch(
-    batches: list[dict[str, Any]],
-    state: dict,
-    dims: list[str],
-    allowed_review_files: set[str],
-    max_files_per_batch: int,
-    *,
-    batch_concerns_fn,
-    log_best_effort_failure_fn,
-    log: object,
-) -> None:
-    """Generate concern signals and append as a batch (best-effort)."""
-    try:
-        from desloppify.engine._concerns.generators import generate_concerns
-
-        concerns = generate_concerns(state)
-        concerns = [
-            concern
-            for concern in concerns
-            if file_in_allowed_scope(getattr(concern, "file", ""), allowed_review_files)
-        ]
-        concerns_batch = batch_concerns_fn(
-            concerns,
-            max_files=max_files_per_batch,
-            active_dimensions=dims,
-        )
-        if concerns_batch:
-            concern_dim = concerns_batch["dimensions"][0]
-            merged = False
-            for existing in batches:
-                if existing.get("dimensions") == [concern_dim]:
-                    existing_files = set(existing.get("files_to_read", []))
-                    for filepath in concerns_batch.get("files_to_read", []):
-                        if filepath not in existing_files:
-                            existing["files_to_read"].append(filepath)
-                            existing_files.add(filepath)
-                    existing["concern_signals"] = concerns_batch.get("concern_signals", [])
-                    existing["concern_signal_count"] = concerns_batch.get("concern_signal_count", 0)
-                    jfc = concerns_batch.get("judgment_finding_counts")
-                    if jfc:
-                        existing["judgment_finding_counts"] = jfc
-                    merged = True
-                    break
-            if not merged:
-                batches.append(concerns_batch)
-    except (ImportError, AttributeError, TypeError, ValueError) as exc:
-        log_best_effort_failure_fn(log, "generate review concern batch", exc)
-
-
 def prepare_holistic_review_payload(
     path: Path,
     lang: object,
@@ -213,44 +160,20 @@ def prepare_holistic_review_payload(
         get_lang_guidance_fn=deps.get_lang_guidance_fn,
     )
 
-    batches = deps.build_investigation_batches_fn(
-        context,
-        lang,
-        repo_root=path,
-        max_files_per_batch=options.max_files_per_batch,
-        state=state,
-    )
-
-    _append_concerns_batch(
-        batches,
-        state,
-        dim_ctx.dims,
-        allowed_review_files,
-        options.max_files_per_batch,
-        batch_concerns_fn=deps.batch_concerns_fn,
-        log_best_effort_failure_fn=deps.log_best_effort_failure_fn,
-        log=deps.logger,
-    )
-
-    batches = deps.filter_batches_to_dimensions_fn(
-        batches,
-        dim_ctx.dims,
-        fallback_max_files=options.max_files_per_batch,
-    )
     include_full_sweep = bool(options.include_full_sweep)
     if options.dimensions:
         include_full_sweep = False
-    if include_full_sweep:
-        deps.append_full_sweep_batch_fn(
-            batches=batches,
-            dims=dim_ctx.dims,
-            all_files=scoped_files,
-            lang=lang,
-            max_files=options.max_files_per_batch,
-        )
-    batches = filter_batches_to_file_scope(
-        batches,
-        allowed_files=allowed_review_files,
+    batches = deps.assemble_holistic_batches_fn(
+        context,
+        lang=lang,
+        repo_root=path,
+        state=state,
+        dims=dim_ctx.dims,
+        all_files=scoped_files,
+        allowed_review_files=allowed_review_files,
+        include_full_sweep=include_full_sweep,
+        max_files_per_batch=options.max_files_per_batch,
+        deps=deps.holistic_batch_deps,
     )
 
     selected_prompts = _build_selected_prompts(
@@ -285,8 +208,61 @@ def prepare_holistic_review_payload(
         allowed_review_files,
     )
 
+    # Attach accumulated dimension contexts to each batch
+    dim_contexts = state.get("dimension_contexts", {})
+    if isinstance(dim_contexts, dict) and dim_contexts:
+        payload["dimension_contexts"] = dim_contexts
+        for batch_item in batches:
+            if not isinstance(batch_item, dict):
+                continue
+            batch_dims = batch_item.get("dimensions", [])
+            if isinstance(batch_dims, list):
+                compact_contexts = _compact_batch_dimension_contexts(
+                    dimensions=batch_dims,
+                    all_contexts=dim_contexts,
+                )
+                if compact_contexts:
+                    batch_item["dimension_contexts"] = compact_contexts
+
     payload["investigation_batches"] = batches
     return payload
+
+
+def _compact_batch_dimension_contexts(
+    *,
+    dimensions: list[str],
+    all_contexts: dict[str, Any],
+) -> dict[str, dict[str, list[dict[str, object]]]]:
+    """Attach a prompt-facing slice of dimension contexts for each batch.
+
+    Batch prompts only need insight headers and settled/positive flags. Keeping
+    this payload compact avoids duplicating full insight descriptions across all
+    batches while preserving packet-level full context in payload["dimension_contexts"].
+    """
+    compact: dict[str, dict[str, list[dict[str, object]]]] = {}
+    for dimension in dimensions:
+        raw_context = all_contexts.get(dimension)
+        if not isinstance(raw_context, dict):
+            continue
+        raw_insights = raw_context.get("insights")
+        if not isinstance(raw_insights, list):
+            continue
+        insights: list[dict[str, object]] = []
+        for item in raw_insights:
+            if not isinstance(item, dict):
+                continue
+            header = str(item.get("header", "")).strip()
+            if not header:
+                continue
+            insight: dict[str, object] = {"header": header}
+            if bool(item.get("settled", False)):
+                insight["settled"] = True
+            if bool(item.get("positive", False)):
+                insight["positive"] = True
+            insights.append(insight)
+        if insights:
+            compact[dimension] = {"insights": insights}
+    return compact
 
 
 __all__ = ["HolisticPrepareDependencies", "prepare_holistic_review_payload"]

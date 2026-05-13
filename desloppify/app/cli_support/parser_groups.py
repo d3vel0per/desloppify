@@ -7,11 +7,13 @@ import argparse
 from desloppify.app.cli_support.parser_groups_admin import (  # noqa: F401 (re-exports)
     _add_config_parser,
     _add_detect_parser,
+    _add_directives_parser,
     _add_dev_parser,
     _add_autofix_parser,
     _add_langs_parser,
     _add_move_parser,
     _add_review_parser,
+    _add_setup_parser,
     _add_update_skill_parser,
     _add_viz_parser,
     _add_zone_parser,
@@ -25,6 +27,7 @@ __all__ = [
     "_add_backlog_parser",
     "_add_config_parser",
     "_add_detect_parser",
+    "_add_directives_parser",
     "_add_dev_parser",
     "_add_exclude_parser",
     "_add_autofix_parser",
@@ -36,6 +39,7 @@ __all__ = [
     "_add_review_parser",
     "_add_scan_parser",
     "_add_show_parser",
+    "_add_setup_parser",
     "_add_status_parser",
     "_add_tree_parser",
     "_add_update_skill_parser",
@@ -58,6 +62,11 @@ examples:
     )
     p_scan.add_argument("--path", type=str, default=None, help="Project root directory (default: auto-detected)")
     p_scan.add_argument("--state", type=str, default=None, help="Path to state file")
+    p_scan.add_argument(
+        "--by-language",
+        action="store_true",
+        help="Run independent scans for each detected language state",
+    )
     p_scan.add_argument(
         "--reset-subjective",
         action="store_true",
@@ -114,6 +123,11 @@ def _add_status_parser(sub) -> None:
     p_status = sub.add_parser("status", help="Full project dashboard: score, dimensions, progress, coaching")
     p_status.add_argument("--state", type=str, default=None, help="Path to state file")
     p_status.add_argument("--json", action="store_true", help="Output as JSON")
+    p_status.add_argument(
+        "--by-language",
+        action="store_true",
+        help="Show independent score rows for detected language states",
+    )
 
 
 def _add_tree_parser(sub) -> None:
@@ -318,7 +332,13 @@ def _add_suppress_parser(sub) -> None:
     p_suppress = sub.add_parser(
         "suppress", help="Permanently silence issues matching a pattern (false positives / accepted debt)"
     )
-    p_suppress.add_argument("pattern", help="File path, glob, or detector::prefix")
+    p_suppress.add_argument(
+        "pattern",
+        help=(
+            "File path, glob, or detector::prefix. Use detector::*::rule to keep "
+            "a suppression across file moves."
+        ),
+    )
     p_suppress.add_argument(
         "--attest",
         type=str,

@@ -11,7 +11,7 @@ from desloppify import state as state_mod
 from desloppify.app.commands.helpers.lang import resolve_lang
 from desloppify.app.commands.helpers.query import write_query
 from desloppify.app.commands.helpers.queue_progress import show_score_with_plan_context
-from desloppify.app.commands.helpers.runtime import command_runtime
+from desloppify.app.commands.helpers.command_runtime import command_runtime
 from desloppify.app.commands.helpers.state import state_path
 from desloppify.base.discovery.file_paths import rel
 from desloppify.base.output.terminal import colorize
@@ -24,7 +24,7 @@ from .apply_retro import (
     _resolve_fixer_results,
     _warn_uncommitted_changes,
 )
-from .options import _COMMAND_POST_FIX
+from .fixer_selection import _COMMAND_POST_FIX
 
 if TYPE_CHECKING:
     from desloppify.languages.framework import FixerConfig, LangRun
@@ -59,9 +59,13 @@ def _print_fix_summary(
         )
     )
     for result in results[:30]:
-        symbols = ", ".join(result["removed"][:5])
-        if len(result["removed"]) > 5:
-            symbols += f" (+{len(result['removed']) - 5})"
+        removed = result.get("removed", [])
+        if removed:
+            symbols = ", ".join(removed[:5])
+            if len(removed) > 5:
+                symbols += f" (+{len(removed) - 5})"
+        else:
+            symbols = result.get("summary", "fixed")
         extra = f"  ({result['lines_removed']} lines)" if result.get("lines_removed") else ""
         print(f"  {rel(result['file'])}{extra}  →  {symbols}")
     if len(results) > 30:

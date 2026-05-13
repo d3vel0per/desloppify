@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from desloppify import state as state_mod
+from desloppify.engine._state.schema import utc_now
 from desloppify.intelligence.review.dimensions import normalize_dimension_name
-from desloppify.intelligence.review.importing.contracts_types import ReviewImportPayload
+from desloppify.intelligence.review.importing.contracts_types import (
+    NormalizedReviewImportPayload,
+)
 
-from . import helpers as import_helpers_mod
+from .parse import ImportParseOptions
 
 
 class ImportFlagValidationError(ValueError):
@@ -34,8 +36,8 @@ def build_import_load_config(
     import_config: ReviewImportConfig,
     override_enabled: bool,
     override_attest: str | None,
-) -> import_helpers_mod.ImportLoadConfig:
-    return import_helpers_mod.ImportLoadConfig(
+) -> ImportParseOptions:
+    return ImportParseOptions(
         lang_name=lang_name,
         allow_partial=import_config.allow_partial,
         trusted_assessment_source=import_config.trusted_assessment_source,
@@ -72,7 +74,7 @@ def validate_import_flag_combos(
         raise ImportFlagValidationError("--manual-override requires --attest")
 
 
-def imported_assessment_keys(issues_data: ReviewImportPayload) -> set[str]:
+def imported_assessment_keys(issues_data: NormalizedReviewImportPayload) -> set[str]:
     """Return normalized assessment dimension keys from payload."""
     raw_assessments = issues_data["assessments"]
     keys: set[str] = set()
@@ -95,7 +97,7 @@ def mark_manual_override_assessments_provisional(
     if not isinstance(store, dict):
         return 0
 
-    now = state_mod.utc_now()
+    now = utc_now()
     expires_scan = int(state.get("scan_count", 0) or 0) + 1
     marked = 0
     for key in sorted(assessment_keys):

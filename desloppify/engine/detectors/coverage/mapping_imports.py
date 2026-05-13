@@ -8,9 +8,11 @@ from desloppify.engine.detectors.test_coverage.io import read_coverage_file
 from desloppify.engine.hook_registry import get_lang_hook
 
 
+
 def _load_lang_test_coverage_module(lang_name: str | None):
     """Load language-specific test coverage helpers from ``lang/<name>/test_coverage.py``."""
     return get_lang_hook(lang_name, "test_coverage") or object()
+
 
 
 def _infer_lang_name(test_files: set[str], production_files: set[str]) -> str | None:
@@ -23,9 +25,12 @@ def _infer_lang_name(test_files: set[str], production_files: set[str]) -> str | 
         ".tsx": "typescript",
         ".js": "typescript",
         ".jsx": "typescript",
+        ".mjs": "javascript",
+        ".cjs": "javascript",
         ".cs": "csharp",
         ".php": "php",
         ".go": "go",
+        ".rs": "rust",
     }
     counts: dict[str, int] = {}
     for file_path in paths:
@@ -37,6 +42,33 @@ def _infer_lang_name(test_files: set[str], production_files: set[str]) -> str | 
     if counts:
         return max(counts.items(), key=lambda item: item[1])[0]
     return None
+
+
+
+def _discover_additional_test_mapping_files(
+    test_files: set[str],
+    production_files: set[str],
+    lang_name: str | None = None,
+) -> set[str]:
+    """Allow language hooks to contribute mapping-only files for coverage discovery."""
+    if lang_name is None:
+        lang_name = _infer_lang_name(test_files, production_files)
+    mod = _load_lang_test_coverage_module(lang_name)
+    discover = getattr(mod, "discover_test_mapping_files", None)
+    if not callable(discover):
+        return set()
+
+    discovered = discover(test_files, production_files)
+    if not discovered:
+        return set()
+
+    result: set[str] = set()
+    for path in discovered:
+        if not path:
+            continue
+        result.add(str(Path(path).resolve()))
+    return result
+
 
 
 def _resolve_import(
@@ -52,6 +84,7 @@ def _resolve_import(
     return None
 
 
+
 def _resolve_barrel_reexports(
     filepath: str,
     production_files: set[str],
@@ -65,6 +98,7 @@ def _resolve_barrel_reexports(
     if callable(resolver):
         return resolver(filepath, production_files)
     return set()
+
 
 
 def _parse_test_imports(
@@ -110,6 +144,7 @@ def _parse_test_imports(
 
 
 __all__ = [
+    "_discover_additional_test_mapping_files",
     "_infer_lang_name",
     "_load_lang_test_coverage_module",
     "_parse_test_imports",

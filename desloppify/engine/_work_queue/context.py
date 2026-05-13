@@ -14,14 +14,12 @@ from desloppify.base.config import (
     DEFAULT_TARGET_STRICT_SCORE,
     target_strict_score_from_config,
 )
-from desloppify.engine.plan_queue import (
-    SubjectiveVisibility,
-    compute_subjective_visibility,
-    has_living_plan,
-    load_plan,
+from desloppify.engine._plan.persistence import (
+    resolve_plan_load_status as resolve_persisted_plan_load_status,
 )
 from desloppify.engine.plan_state import PlanLoadStatus
 from desloppify.engine._state.schema import StateModel
+from desloppify.engine._work_queue.snapshot import QueueSnapshot, build_queue_snapshot
 
 
 class _PlanAutoLoad:
@@ -37,15 +35,15 @@ PlanOption = dict | None | _PlanAutoLoad
 class QueueContext:
     """Immutable snapshot of resolved queue parameters.
 
-    Built once via :func:`queue_context`, then threaded through
-    ``build_work_queue``, ``plan_aware_queue_breakdown``, and command
-    helpers so every call site agrees on plan, target, and policy.
+    Built once via :func:`queue_context`, then threaded through queue
+    builders and command helpers so every call site agrees on plan,
+    target, and canonical queue facts.
     """
 
     plan: dict | None
     target_strict: float
-    policy: SubjectiveVisibility
     plan_load_status: PlanLoadStatus
+    snapshot: QueueSnapshot
 
 
 def resolve_plan_load_status(
@@ -55,28 +53,7 @@ def resolve_plan_load_status(
     """Resolve plan loading and explicitly report degraded mode."""
     if not isinstance(plan, _PlanAutoLoad):
         return PlanLoadStatus(plan=plan, degraded=False, error_kind=None)
-
-    if not has_living_plan():
-        return PlanLoadStatus(plan=None, degraded=False, error_kind=None)
-
-    try:
-        resolved_plan = load_plan()
-        return PlanLoadStatus(plan=resolved_plan, degraded=False, error_kind=None)
-    except OSError as exc:
-        return PlanLoadStatus(
-            plan=None,
-            degraded=True,
-            error_kind=exc.__class__.__name__,
-        )
-    except (
-        ValueError,
-        UnicodeDecodeError,
-    ) as exc:
-        return PlanLoadStatus(
-            plan=None,
-            degraded=True,
-            error_kind=exc.__class__.__name__,
-        )
+    return resolve_persisted_plan_load_status()
 
 
 def queue_context(
@@ -94,9 +71,8 @@ def queue_context(
        ``load_plan()`` (guarded by ``PLAN_LOAD_EXCEPTIONS``).
     2. **target_strict** — explicit float wins; ``None`` reads from *config*
        via ``target_strict_score_from_config``; final fallback is ``95.0``.
-    3. **policy** — ``compute_subjective_visibility(state, ...)`` with the
-       resolved plan and target_strict so every downstream consumer sees
-       the same objective-vs-subjective balance.
+    3. **snapshot** — canonical queue phase and partitions derived from the
+       resolved plan and target_strict.
     """
     # --- resolve plan ---
     plan_load_status = resolve_plan_load_status(plan=plan)
@@ -110,18 +86,17 @@ def queue_context(
     else:
         resolved_target = DEFAULT_TARGET_STRICT_SCORE
 
-    # --- resolve policy ---
-    resolved_policy = compute_subjective_visibility(
+    snapshot = build_queue_snapshot(
         state,
-        target_strict=resolved_target,
         plan=resolved_plan,
+        target_strict=resolved_target,
     )
 
     return QueueContext(
         plan=resolved_plan,
         target_strict=resolved_target,
-        policy=resolved_policy,
         plan_load_status=plan_load_status,
+        snapshot=snapshot,
     )
 
 

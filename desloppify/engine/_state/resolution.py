@@ -12,6 +12,7 @@ __all__ = [
 
 from desloppify.base.text_utils import is_numeric
 from desloppify.engine._state.filtering import _matches_pattern
+from desloppify.engine._state.issue_semantics import is_review_finding
 from desloppify.engine._state.schema import (
     StateModel,
     ensure_state_defaults,
@@ -21,6 +22,20 @@ from desloppify.engine._state.schema import (
 
 
 from desloppify.engine._state import _recompute_stats
+
+
+def _preserve_integrity_target(state: StateModel) -> float | None:
+    """Extract the current subjective integrity target so recompute doesn't erase it."""
+    integrity = state.get("subjective_integrity")
+    if not isinstance(integrity, dict):
+        return None
+    raw = integrity.get("target_score")
+    if raw is None:
+        return None
+    try:
+        return max(0.0, min(100.0, float(raw)))
+    except (TypeError, ValueError):
+        return None
 
 
 def coerce_assessment_score(value: object) -> float | None:
@@ -58,7 +73,7 @@ def _mark_stale_assessments_on_review_resolve(
 
     touched_dimensions: set[str] = set()
     for issue in resolved_issues:
-        if issue.get("detector") != "review":
+        if not is_review_finding(issue):
             continue
         dimension = str(issue.get("detail", {}).get("dimension", "")).strip()
         if dimension:
@@ -89,7 +104,7 @@ def match_issues(
     ensure_state_defaults(state)
     return [
         issue
-        for issue_id, issue in state["issues"].items()
+        for issue_id, issue in state["work_items"].items()
         if not issue.get("suppressed")
         if (status_filter == "all" or issue["status"] == status_filter)
         and _matches_pattern(issue_id, issue, pattern)
@@ -108,6 +123,29 @@ def resolve_issues(
     now = utc_now()
     resolved: list[str] = []
     resolved_issues: list[dict] = []
+
+    def _refresh_original_wontfix(issue: dict) -> None:
+        if status != "fixed" or issue.get("detector") != "stale_wontfix":
+            return
+        detail = issue.get("detail", {})
+        if not isinstance(detail, dict):
+            return
+        original_issue_id = detail.get("original_issue_id")
+        if not isinstance(original_issue_id, str) or not original_issue_id:
+            return
+        original = state["work_items"].get(original_issue_id)
+        if not isinstance(original, dict) or original.get("status") != "wontfix":
+            return
+        snapshot_scan_count = int(state.get("scan_count", 0) or 0)
+        original["wontfix_scan_count"] = snapshot_scan_count
+        original["wontfix_snapshot"] = {
+            "captured_at": now,
+            "scan_count": snapshot_scan_count,
+            "tier": original.get("tier"),
+            "confidence": original.get("confidence"),
+            "detail": copy.deepcopy(original.get("detail", {})),
+        }
+
     status_filter = "all" if status == "open" else "open"
     for issue in match_issues(state, pattern, status_filter=status_filter):
         previous_status = str(issue.get("status", "open")).strip() or "open"
@@ -158,6 +196,7 @@ def resolve_issues(
         }
         updates.update(extra_updates)
         issue.update(updates)
+        _refresh_original_wontfix(issue)
         resolved.append(issue["id"])
         resolved_issues.append(issue)
 
@@ -168,6 +207,10 @@ def resolve_issues(
         now=now,
     )
 
-    _recompute_stats(state, scan_path=state.get("scan_path"))
+    _recompute_stats(
+        state,
+        scan_path=state.get("scan_path"),
+        subjective_integrity_target=_preserve_integrity_target(state),
+    )
     validate_state_invariants(state)
     return resolved

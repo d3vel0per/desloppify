@@ -8,9 +8,10 @@ from dataclasses import dataclass
 from desloppify.base.output.terminal import colorize
 from desloppify.state_io import utc_now
 
-from ..helpers import purge_triage_stage
+from ..stage_queue import purge_triage_stage
 
 _STAGE_LABELS = {
+    "strategize": "Strategize",
     "observe": "Observe",
     "reflect": "Reflect",
     "organize": "Organize",

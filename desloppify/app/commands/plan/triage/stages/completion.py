@@ -9,34 +9,36 @@ from desloppify.base.output.user_message import print_user_message
 
 from .records import record_confirm_existing_completion
 from .rendering import _print_complete_summary
-from ..validation.core import (
-    _auto_confirm_enrich_for_complete,
-    _completion_clusters_valid,
+from ..validation.completion_policy import (
     _completion_strategy_valid,
     _confirm_existing_stages_valid,
     _confirm_note_valid,
     _confirm_strategy_valid,
     _confirmed_text_or_error,
     _note_cites_new_issues_or_error,
-    _require_enrich_stage_for_complete,
-    _require_organize_stage_for_complete,
     _require_prior_strategy_for_confirm,
-    _require_sense_check_stage_for_complete,
     _resolve_completion_strategy,
     _resolve_confirm_existing_strategy,
+    evaluate_completion_readiness,
 )
 from ..validation.completion_stages import (
+    _auto_confirm_enrich_for_complete,
     _auto_confirm_stage_for_complete,
+    _require_enrich_stage_for_complete,
+    _require_organize_stage_for_complete,
+    _require_sense_check_stage_for_complete,
 )
-from ..helpers import (
-    apply_completion,
-    has_triage_in_queue,
+from ..validation.enrich_checks import _underspecified_steps
+from ..completion_flow import apply_completion
+from ..review_coverage import (
     manual_clusters_with_issues,
     open_review_ids_from_state,
     sync_undispositioned_triage_meta,
     triage_coverage,
 )
+from ..stage_queue import has_triage_in_queue
 from ..services import TriageServices, default_triage_services
+from .helpers import active_triage_issue_scope, triage_scoped_plan
 
 
 def _print_completion_coverage_warning(*, organized: int, total: int) -> None:
@@ -168,46 +170,45 @@ def _cmd_triage_complete(
     stages = meta.get("triage_stages", {})
 
     state = resolved_services.command_runtime(args).state
-    review_ids = open_review_ids_from_state(state)
+    triage_scope = active_triage_issue_scope(plan, state)
+    review_ids = open_review_ids_from_state(state) if triage_scope is None else triage_scope
 
-    completion_stage_checks = (
-        (
-            _require_organize_stage_for_complete,
-            lambda: _auto_confirm_stage_for_complete(
-                plan=plan,
-                stages=stages,
-                stage="organize",
-                attestation=attestation,
-                save_plan_fn=resolved_services.save_plan,
-            ),
-        ),
-        (
-            _require_enrich_stage_for_complete,
-            lambda: _auto_confirm_enrich_for_complete(
-                plan=plan,
-                stages=stages,
-                attestation=attestation,
-                save_plan_fn=resolved_services.save_plan,
-            ),
-        ),
-        (
-            _require_sense_check_stage_for_complete,
-            lambda: _auto_confirm_stage_for_complete(
-                plan=plan,
-                stages=stages,
-                stage="sense-check",
-                attestation=attestation,
-                save_plan_fn=resolved_services.save_plan,
-            ),
-        ),
+    # Organize gate
+    if not _require_organize_stage_for_complete(plan=plan, meta=meta, stages=stages):
+        return
+    if not _auto_confirm_stage_for_complete(
+        plan=plan, stages=stages, stage="organize",
+        attestation=attestation, save_plan_fn=resolved_services.save_plan,
+    ):
+        return
+
+    # Enrich gate — compute underspecified steps once, share across require + confirm
+    underspec = _underspecified_steps(triage_scoped_plan(plan, state))
+    if not _require_enrich_stage_for_complete(
+        plan=plan, meta=meta, stages=stages, underspec=underspec,
+    ):
+        return
+    if not _auto_confirm_enrich_for_complete(
+        plan=plan, stages=stages, attestation=attestation,
+        save_plan_fn=resolved_services.save_plan, underspec=underspec,
+    ):
+        return
+
+    # Sense-check gate
+    if not _require_sense_check_stage_for_complete(plan=plan, meta=meta, stages=stages):
+        return
+    if not _auto_confirm_stage_for_complete(
+        plan=plan, stages=stages, stage="sense-check",
+        attestation=attestation, save_plan_fn=resolved_services.save_plan,
+    ):
+        return
+
+    readiness = evaluate_completion_readiness(
+        plan,
+        state,
+        require_confirmed_stages=False,
     )
-    for require_stage, confirm_stage in completion_stage_checks:
-        if not require_stage(plan=plan, meta=meta, stages=stages):
-            return
-        if not confirm_stage():
-            return
-
-    if not _completion_clusters_valid(plan, state):
+    if not readiness.ok:
         _record_incomplete_recovery(
             plan=plan,
             state=state,
@@ -216,7 +217,8 @@ def _cmd_triage_complete(
         )
         return
 
-    organized, total, _clusters = triage_coverage(plan, open_review_ids=review_ids)
+    organized = readiness.organized
+    total = readiness.total
     if total > 0 and organized == 0:
         _print_completion_coverage_warning(organized=organized, total=total)
         return

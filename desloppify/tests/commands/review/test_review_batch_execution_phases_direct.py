@@ -74,8 +74,8 @@ def test_prepare_batch_run_returns_none_for_dry_run(tmp_path: Path) -> None:
         "dimension_prompts": {"design_coherence": "prompt"},
     }
 
-    def prepare_run_artifacts_fn(**kwargs):
-        run_dir = kwargs["run_root"] / kwargs["stamp"]
+    def prepare_run_artifacts_fn(request):
+        run_dir = request.run_root / request.stamp
         logs_dir = run_dir / "logs"
         prompts_dir = run_dir / "prompts"
         results_dir = run_dir / "results"
@@ -91,7 +91,7 @@ def test_prepare_batch_run_returns_none_for_dry_run(tmp_path: Path) -> None:
     deps = SimpleNamespace(
         colorize_fn=lambda text, _tone=None: text,
         run_stamp_fn=lambda: "stamp",
-        load_or_prepare_packet_fn=lambda *_a, **_k: (
+        load_or_prepare_packet_fn=lambda _request: (
             packet,
             tmp_path / "packet.json",
             tmp_path / "prompt.json",
@@ -134,7 +134,7 @@ def test_execute_batch_run_partial_path_records_failures() -> None:
     printed_failures: list[list[int]] = []
     prepared = _prepared_context(append_run_log=logs.append)
     deps = SimpleNamespace(
-        run_codex_batch_fn=lambda *_a, **_k: 0,
+        run_batch_fn=lambda *_a, **_k: 0,
         execute_batches_fn=lambda **_k: [1],
         collect_batch_results_fn=lambda **_k: ({}, []),
         colorize_fn=lambda text, _tone=None: text,
@@ -173,7 +173,7 @@ def test_execute_batch_run_keyboard_interrupt_exits_130() -> None:
         write_run_summary=lambda **kwargs: summary_calls.append(kwargs),
     )
     deps = SimpleNamespace(
-        run_codex_batch_fn=lambda *_a, **_k: 0,
+        run_batch_fn=lambda *_a, **_k: 0,
         execute_batches_fn=lambda **_k: (_ for _ in ()).throw(KeyboardInterrupt()),
         collect_batch_results_fn=lambda **_k: ({}, []),
         colorize_fn=lambda text, _tone=None: text,
@@ -222,3 +222,110 @@ def test_merge_and_import_batch_run_calls_all_pipeline_steps() -> None:
         phases_mod.import_and_finalize = original_import
 
     assert calls == ["enforce", "import"]
+
+
+def test_is_partial_batch_retry_detects_subset() -> None:
+    """Selected indexes that are a strict subset of all batches is a partial retry."""
+    ctx = _prepared_context(
+        batches=[{"dimensions": ["a"]}, {"dimensions": ["b"]}, {"dimensions": ["c"]}],
+        selected_indexes=[1],
+    )
+    assert phases_mod._is_partial_batch_retry(ctx) is True
+
+
+def test_is_partial_batch_retry_false_for_full_run() -> None:
+    ctx = _prepared_context(
+        batches=[{"dimensions": ["a"]}, {"dimensions": ["b"]}],
+        selected_indexes=[0, 1],
+    )
+    assert phases_mod._is_partial_batch_retry(ctx) is False
+
+
+def test_partial_retry_bypasses_coverage_gate() -> None:
+    """When --only-batches selects a subset, the coverage gate gets allow_partial=True."""
+    captured_kwargs: dict = {}
+    original_merge = phases_mod.merge_and_write_results
+    original_enforce = phases_mod.enforce_import_coverage
+    original_import = phases_mod.import_and_finalize
+
+    # Return missing dims so the gate would normally block.
+    phases_mod.merge_and_write_results = lambda **_k: (Path("merged.json"), ["missing_dim"])
+
+    def capture_enforce(**kwargs):
+        captured_kwargs.update(kwargs)
+
+    phases_mod.enforce_import_coverage = capture_enforce
+    phases_mod.import_and_finalize = lambda **_k: None
+    try:
+        # 3 batches but only batch 1 selected => partial retry
+        phases_mod.merge_and_import_batch_run(
+            prepared=_prepared_context(
+                allow_partial=False,
+                batches=[{"dimensions": ["a"]}, {"dimensions": ["b"]}, {"dimensions": ["c"]}],
+                selected_indexes=[1],
+                append_run_log=lambda *_a, **_k: None,
+                args=SimpleNamespace(),
+            ),
+            executed=_executed_context(),
+            state_file=Path("state.json"),
+            deps=SimpleNamespace(
+                merge_batch_results_fn=lambda *_a, **_k: {"issues": []},
+                build_import_provenance_fn=lambda **_k: {},
+                safe_write_text_fn=lambda *_a, **_k: None,
+                colorize_fn=lambda text, _tone=None: text,
+                do_import_fn=lambda *_a, **_k: None,
+                run_followup_scan_fn=lambda **_k: 0,
+            ),
+        )
+    finally:
+        phases_mod.merge_and_write_results = original_merge
+        phases_mod.enforce_import_coverage = original_enforce
+        phases_mod.import_and_finalize = original_import
+
+    # The gate should have been called with allow_partial=True despite
+    # the prepared context having allow_partial=False.
+    assert captured_kwargs["allow_partial"] is True
+
+
+def test_full_run_does_not_bypass_coverage_gate() -> None:
+    """A full run (all batches selected) should NOT override allow_partial."""
+    captured_kwargs: dict = {}
+    original_merge = phases_mod.merge_and_write_results
+    original_enforce = phases_mod.enforce_import_coverage
+    original_import = phases_mod.import_and_finalize
+
+    phases_mod.merge_and_write_results = lambda **_k: (Path("merged.json"), ["missing_dim"])
+
+    def capture_enforce(**kwargs):
+        captured_kwargs.update(kwargs)
+
+    phases_mod.enforce_import_coverage = capture_enforce
+    phases_mod.import_and_finalize = lambda **_k: None
+    try:
+        # All 2 batches selected => full run
+        phases_mod.merge_and_import_batch_run(
+            prepared=_prepared_context(
+                allow_partial=False,
+                batches=[{"dimensions": ["a"]}, {"dimensions": ["b"]}],
+                selected_indexes=[0, 1],
+                append_run_log=lambda *_a, **_k: None,
+                args=SimpleNamespace(),
+            ),
+            executed=_executed_context(),
+            state_file=Path("state.json"),
+            deps=SimpleNamespace(
+                merge_batch_results_fn=lambda *_a, **_k: {"issues": []},
+                build_import_provenance_fn=lambda **_k: {},
+                safe_write_text_fn=lambda *_a, **_k: None,
+                colorize_fn=lambda text, _tone=None: text,
+                do_import_fn=lambda *_a, **_k: None,
+                run_followup_scan_fn=lambda **_k: 0,
+            ),
+        )
+    finally:
+        phases_mod.merge_and_write_results = original_merge
+        phases_mod.enforce_import_coverage = original_enforce
+        phases_mod.import_and_finalize = original_import
+
+    # Full run should preserve the original allow_partial=False.
+    assert captured_kwargs["allow_partial"] is False

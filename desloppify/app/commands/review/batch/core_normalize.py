@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-
 from desloppify.intelligence.review.feedback_contract import (
     DIMENSION_NOTE_ISSUES_KEY,
     HIGH_SCORE_ISSUES_NOTE_THRESHOLD,
@@ -24,6 +23,7 @@ from .core_models import (
     BatchDimensionNotePayload,
     BatchIssuePayload,
     BatchQualityPayload,
+    DismissedConcernPayload,
     NormalizedBatchIssue,
 )
 
@@ -116,13 +116,19 @@ def _validate_dimension_judgment(
         raw.get("strengths"),
         require_complete=require_complete,
     )
-    issue_character = _normalize_dimension_judgment_text(
+
+    dimension_character = _normalize_dimension_judgment_text(
         key,
-        raw.get("issue_character"),
-        field_name="issue_character",
-        require_complete=require_complete,
+        raw.get("dimension_character"),
+        field_name="dimension_character",
+        require_complete=False,
         log_fn=log_fn,
     )
+    if require_complete and not dimension_character:
+        raise ValueError(
+            f"dimension_judgment.{key} must include dimension_character"
+        )
+
     score_rationale = _normalize_dimension_judgment_text(
         key,
         raw.get("score_rationale"),
@@ -132,14 +138,14 @@ def _validate_dimension_judgment(
         min_length=50,
     )
 
-    if not issue_character and not score_rationale and not strengths:
+    if not dimension_character and not score_rationale and not strengths:
         return None
 
     result: BatchDimensionJudgmentPayload = {}
     if strengths:
         result["strengths"] = strengths
-    if issue_character:
-        result["issue_character"] = issue_character
+    if dimension_character:
+        result["dimension_character"] = dimension_character
     if score_rationale:
         result["score_rationale"] = score_rationale
     return result
@@ -158,8 +164,7 @@ def _normalize_dimension_judgment_strengths(
             for item in strengths_raw[:5]
             if isinstance(item, str) and str(item).strip()
         ]
-    if require_complete:
-        raise ValueError(f"dimension_judgment.{key}.strengths must be an array")
+    # Strengths are now optional — backfilled from positive context insights
     return []
 
 
@@ -182,8 +187,8 @@ def _normalize_dimension_judgment_text(
         log_fn(f"  dimension_judgment.{key}.{field_name}: missing or empty")
         return ""
     if min_length is not None and len(value) < min_length:
-        log_fn(
-            f"  dimension_judgment.{key}.{field_name}: "
+        raise ValueError(
+            f"dimension_judgment.{key}.{field_name}: "
             f"too short ({len(value)} chars, want ≥{min_length})"
         )
     return value
@@ -232,9 +237,9 @@ def _build_normalized_issue(
     )
 
 
-def _build_dismissed_concern_payload(issue: ReviewIssuePayload) -> BatchIssuePayload:
+def _build_dismissed_concern_payload(issue: ReviewIssuePayload) -> DismissedConcernPayload:
     """Return a minimal dismissed-concern payload preserved for later import."""
-    payload: BatchIssuePayload = {  # type: ignore[assignment]
+    payload: DismissedConcernPayload = {
         "concern_verdict": "dismissed",
         "concern_fingerprint": str(issue.get("concern_fingerprint", "")).strip(),
     }
@@ -515,10 +520,98 @@ def _normalize_dimension_judgments(
         )
         if validated is None:
             raise ValueError(
-                f"dimension_judgment.{key} must include strengths, issue_character, and score_rationale"
+                f"dimension_judgment.{key} must include dimension_character and score_rationale"
             )
         dimension_judgment[key] = validated
     return dimension_judgment
+
+
+_CONTEXT_HEADER_MAX_LENGTH = 80
+_CONTEXT_DESCRIPTION_MAX_LENGTH = 500
+
+
+def _normalize_context_additions(
+    updates: dict[str, object],
+) -> list[dict[str, object]]:
+    """Normalize one dimension's ``add`` list for ``context_updates``."""
+    add_raw = updates.get("add")
+    if not isinstance(add_raw, list):
+        return []
+
+    validated: list[dict[str, object]] = []
+    for item in add_raw:
+        if not isinstance(item, dict):
+            continue
+        header = item.get("header")
+        description = item.get("description")
+        if not isinstance(header, str) or not header.strip():
+            continue
+        if not isinstance(description, str) or not description.strip():
+            continue
+        entry: dict[str, object] = {
+            "header": header.strip()[:_CONTEXT_HEADER_MAX_LENGTH],
+            "description": description.strip()[:_CONTEXT_DESCRIPTION_MAX_LENGTH],
+            "settled": bool(item.get("settled", False)),
+        }
+        if item.get("positive") is not None:
+            entry["positive"] = bool(item["positive"])
+        validated.append(entry)
+    return validated
+
+
+def _normalize_context_header_list(
+    updates: dict[str, object],
+    *,
+    key: str,
+) -> list[str]:
+    """Normalize one header-list operation from ``context_updates``."""
+    raw_list = updates.get(key)
+    if not isinstance(raw_list, list):
+        return []
+    return [header.strip() for header in raw_list if isinstance(header, str) and header.strip()]
+
+
+def _normalize_dimension_context_updates(
+    updates: dict[str, object],
+) -> dict[str, object]:
+    """Normalize one dimension's context update payload."""
+    result: dict[str, object] = {}
+
+    additions = _normalize_context_additions(updates)
+    if additions:
+        result["add"] = additions
+
+    for key in ("remove", "settle", "unsettle"):
+        headers = _normalize_context_header_list(updates, key=key)
+        if headers:
+            result[key] = headers
+
+    return result
+
+
+def _normalize_context_updates(
+    payload: dict[str, object],
+    allowed_dims: set[str],
+) -> dict[str, dict[str, object]]:
+    """Extract and validate context_updates from a batch payload.
+
+    Silently drops malformed entries rather than failing the whole batch.
+    """
+    raw = payload.get("context_updates")
+    if not isinstance(raw, dict):
+        return {}
+
+    result: dict[str, dict[str, object]] = {}
+    for dim, updates in raw.items():
+        if not isinstance(dim, str) or dim not in allowed_dims:
+            continue
+        if not isinstance(updates, dict):
+            continue
+        dim_result = _normalize_dimension_context_updates(updates)
+        if dim_result:
+            result[dim] = dim_result
+
+    return result
 
 
 def normalize_batch_result(
@@ -534,6 +627,7 @@ def normalize_batch_result(
     dict[str, BatchDimensionNotePayload],
     dict[str, BatchDimensionJudgmentPayload],
     BatchQualityPayload,
+    dict[str, dict[str, object]],
 ]:
     """Validate and normalize one batch payload."""
     if "assessments" not in payload:
@@ -587,12 +681,18 @@ def normalize_batch_result(
         high_score_missing_issue_note,
         expected_dimensions=len(allowed_dims),
     )
+    context_updates = _normalize_context_updates(payload, allowed_dims)
+    all_issues: list[BatchIssuePayload] = [
+        *[issue.to_payload() for issue in issues],
+        *dismissed_concerns,
+    ]
     return (
         assessments,
-        [issue.to_payload() for issue in issues] + list(dismissed_concerns),
+        all_issues,
         dimension_notes,
         dimension_judgment,
         quality,
+        context_updates,
     )
 
 

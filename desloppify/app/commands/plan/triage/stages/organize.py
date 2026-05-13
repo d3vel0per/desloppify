@@ -7,22 +7,41 @@ import argparse
 from desloppify.base.output.terminal import colorize
 
 from ..display.dashboard import print_organize_result
-from ..helpers import (
-    count_log_activity_since,
-    has_triage_in_queue,
-    open_review_ids_from_state,
-)
+from ..completion_flow import count_log_activity_since
+from ..review_coverage import open_review_ids_from_state
+from ..stage_queue import has_triage_in_queue
 from ..services import TriageServices, default_triage_services
-from ..validation.core import (
+from ..validation.stage_policy import (
     ReflectAutoConfirmDeps,
-    _auto_confirm_reflect_for_organize,
+    auto_confirm_reflect_for_organize,
+)
+from ..validation.organize_policy import (
     _clusters_enriched_or_error,
     _manual_clusters_or_error,
     _organize_report_or_error,
-    _require_reflect_stage_for_organize,
     _unclustered_review_issues_or_error,
+    _validate_organize_against_ledger_or_error,
+    validate_backlog_promotions_executed,
 )
+from ..validation.stage_policy import require_prerequisite
 from .records import record_organize_stage
+
+
+def _require_reflect_stage_for_organize(stages: dict) -> bool:
+    return require_prerequisite(
+        stages,
+        flow="organize",
+        messages={
+            "observe": (
+                "  Cannot organize: observe stage not complete.",
+                '  Run: desloppify plan triage --stage observe --report "..."',
+            ),
+            "reflect": (
+                "  Cannot organize: reflect stage not complete.",
+                '  Run: desloppify plan triage --stage reflect --report "..."',
+            ),
+        },
+    )
 
 
 def _enforce_cluster_activity_for_organize(
@@ -93,7 +112,7 @@ def _validate_organize_submission(
 ) -> tuple[list[str], str] | None:
     open_review_ids = open_review_ids_from_state(state)
     triage_input = services.collect_triage_input(plan, state)
-    if not _auto_confirm_reflect_for_organize(
+    if not auto_confirm_reflect_for_organize(
         args=args,
         plan=plan,
         stages=stages,
@@ -109,10 +128,20 @@ def _validate_organize_submission(
     manual_clusters = _manual_clusters_or_error(plan, open_review_ids=open_review_ids)
     if manual_clusters is None:
         return None
-    if not _clusters_enriched_or_error(plan):
+    if not _clusters_enriched_or_error(plan, state):
         return None
     if not _unclustered_review_issues_or_error(plan, state):
         return None
+    if not _validate_organize_against_ledger_or_error(
+        plan=plan, stages=stages,
+    ):
+        return None
+
+    # Warn (non-blocking) when reflect requested backlog promotions that weren't executed
+    backlog_warnings = validate_backlog_promotions_executed(plan=plan, stages=stages)
+    for warning in backlog_warnings:
+        print(colorize(f"  Warning: {warning}", "yellow"))
+
     if not _enforce_cluster_activity_for_organize(
         plan=plan,
         stages=stages,
@@ -127,7 +156,10 @@ def _validate_organize_submission(
     if normalized_report is None:
         return None
 
-    from .evidence_parsing import format_evidence_failures, validate_report_references_clusters
+    from .evidence_parsing import (
+        format_evidence_failures,
+        validate_report_references_clusters,
+    )
 
     cluster_ref_failures = validate_report_references_clusters(normalized_report, manual_clusters)
     if cluster_ref_failures:

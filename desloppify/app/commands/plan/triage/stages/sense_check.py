@@ -10,6 +10,7 @@ from pathlib import Path
 from desloppify.base.output.terminal import colorize
 
 from .records import record_sense_check_stage, resolve_reusable_report
+from .helpers import value_check_targets
 from ..validation.enrich_quality import evaluate_enrich_quality
 from ..validation.enrich_checks import (
     _steps_missing_issue_refs,
@@ -18,7 +19,8 @@ from ..validation.enrich_checks import (
     _steps_without_effort,
     _underspecified_steps,
 )
-from ..helpers import has_triage_in_queue, open_review_ids_from_state, print_cascade_clear_feedback
+from ..review_coverage import active_triage_issue_ids, open_review_ids_from_state
+from ..stage_queue import has_triage_in_queue, print_cascade_clear_feedback
 from ..services import TriageServices, default_triage_services
 from .enrich import ColorizeFn
 
@@ -55,6 +57,7 @@ def _sense_check_report(
 
 def _sense_check_quality_problems(
     plan: dict,
+    state: dict,
     *,
     deps: SenseCheckStageDeps,
 ) -> list[str]:
@@ -63,15 +66,17 @@ def _sense_check_quality_problems(
         from desloppify.base.discovery.paths import get_project_root
 
     repo_root = get_project_root()
+    triage_ids = active_triage_issue_ids(plan, state) or None
     quality_report = evaluate_enrich_quality(
         plan,
         repo_root,
         phase_label="sense-check",
-        bad_paths_severity="failure",
+        bad_paths_severity="warning",
         missing_effort_severity="failure",
         include_missing_issue_refs=True,
         include_vague_detail=True,
         stale_issue_refs_severity=None,
+        triage_issue_ids=triage_ids,
     )
     return [issue.message for issue in quality_report.failures]
 
@@ -113,7 +118,7 @@ def _sense_check_evidence_failures(
         validate_report_has_file_paths,
         validate_report_references_clusters,
     )
-    from ..helpers import manual_clusters_with_issues
+    from ..review_coverage import manual_clusters_with_issues
 
     failures: list[object] = []
     if open_review_ids_from_state(state):
@@ -173,7 +178,7 @@ def run_stage_sense_check(
         print(resolved_deps.colorize("  Run: desloppify plan triage --confirm enrich", "dim"))
         return
 
-    problems = _sense_check_quality_problems(plan, deps=resolved_deps)
+    problems = _sense_check_quality_problems(plan, state, deps=resolved_deps)
     if problems:
         _print_sense_check_problems(problems, colorize_fn=resolved_deps.colorize)
         return
@@ -201,11 +206,18 @@ def run_stage_sense_check(
         )
 
     stages = meta.setdefault("triage_stages", {})
+    frozen_value_targets = getattr(args, "value_targets", None)
+    if not isinstance(frozen_value_targets, list):
+        if existing_stage and isinstance(existing_stage.get("value_targets"), list):
+            frozen_value_targets = list(existing_stage["value_targets"])
+        else:
+            frozen_value_targets = value_check_targets(plan, state)
     cleared = resolved_deps.record_sense_check_stage(
         stages,
         report=report,
         existing_stage=existing_stage,
         is_reuse=is_reuse,
+        value_targets=frozen_value_targets,
     )
 
     resolved_services.save_plan(plan)

@@ -7,8 +7,6 @@ Upgraded from generic_lang to full class-based plugin.
 from __future__ import annotations
 
 from desloppify.base.discovery.paths import get_area
-from desloppify.engine.hook_registry import register_lang_hooks
-from desloppify.engine.policy.zones import COMMON_ZONE_RULES, Zone, ZoneRule
 from desloppify.languages._framework.base.phase_builders import (
     detector_phase_security,
     detector_phase_signature,
@@ -16,8 +14,9 @@ from desloppify.languages._framework.base.phase_builders import (
     shared_subjective_duplicates_tail,
 )
 from desloppify.languages._framework.base.types import DetectorPhase, LangConfig
-from desloppify.languages._framework.generic import make_tool_phase
-from desloppify.languages._framework.registration import register_full_plugin
+from desloppify.languages._framework.generic_support.core import make_tool_phase
+from desloppify.languages._framework.registry.registration import register_full_plugin
+from desloppify.languages._framework.registry.state import register_lang_hooks
 from desloppify.languages._framework.treesitter.phases import all_treesitter_phases
 from desloppify.languages.go import test_coverage as go_test_coverage_hooks
 from desloppify.languages.go.commands import get_detect_commands
@@ -38,11 +37,9 @@ from desloppify.languages.go.review import (
     module_patterns,
 )
 
-GO_ENTRY_PATTERNS = ["/main.go", "/cmd/"]
+from desloppify.languages.go._zones import GO_ZONE_RULES
 
-GO_ZONE_RULES = [
-    ZoneRule(Zone.TEST, ["_test.go"]),
-] + COMMON_ZONE_RULES
+GO_ENTRY_PATTERNS = ["/main.go", "/cmd/"]
 
 class GoConfig(LangConfig):
     """Go language configuration."""

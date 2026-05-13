@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import desloppify.engine._plan.schema.migrations as migrations
+from desloppify.engine._plan.schema.version_upgrades import V7_SCHEMA_VERSION
 
 
 def test_ensure_container_types_sets_defaults_and_renames_keys() -> None:
@@ -25,6 +26,21 @@ def test_ensure_container_types_sets_defaults_and_renames_keys() -> None:
     assert "finding_snapshot_hash" not in plan["epic_triage_meta"]
     assert plan["uncommitted_issues"] == ["x"]
     assert plan["commit_tracking_branch"] is None
+
+
+def test_ensure_container_types_rename_overwrites_existing_target_key() -> None:
+    plan = {
+        "epic_triage_meta": {"finding_snapshot_hash": "abc", "issue_snapshot_hash": ""},
+        "uncommitted_findings": ["x"],
+        "uncommitted_issues": [],
+    }
+
+    migrations.ensure_container_types(plan)
+
+    assert plan["epic_triage_meta"]["issue_snapshot_hash"] == "abc"
+    assert "finding_snapshot_hash" not in plan["epic_triage_meta"]
+    assert plan["uncommitted_issues"] == ["x"]
+    assert "uncommitted_findings" not in plan
 
 
 def test_migrate_synthesis_to_triage_renames_ids_meta_and_cluster_fields() -> None:
@@ -68,7 +84,7 @@ def test_upgrade_plan_to_v7_runs_legacy_cleanup() -> None:
     changed = migrations.upgrade_plan_to_v7(plan)
 
     assert changed is True
-    assert plan["version"] == migrations.V7_SCHEMA_VERSION
+    assert plan["version"] == V7_SCHEMA_VERSION
     assert "epics" not in plan
     assert "epic_synthesis_meta" not in plan
     assert "pending_plan_gate" not in plan
@@ -76,7 +92,7 @@ def test_upgrade_plan_to_v7_runs_legacy_cleanup() -> None:
     assert "deferred" in plan and plan["deferred"] == []
 
 
-def test_normalize_cluster_defaults_restores_issue_ids_from_step_refs_and_log() -> None:
+def test_normalize_cluster_defaults_restores_issue_ids_from_execution_log() -> None:
     plan = {
         "clusters": {
             "manual": {

@@ -11,6 +11,7 @@ __all__ = [
 ]
 
 from desloppify.base.registry import DETECTORS
+from desloppify.engine._state.issue_semantics import ensure_work_item_semantics
 from desloppify.engine._state.merge_history import (
     _append_scan_history,
     _build_merge_diff,
@@ -37,11 +38,48 @@ from desloppify.engine._state import _recompute_stats
 from desloppify.base.registry import get_detector_meta
 
 
+def _latest_trusted_assessment_import_timestamp(state: StateModel) -> str:
+    """Return the newest trusted assessment-import timestamp, if present."""
+    for raw_entry in reversed(state.get("assessment_import_audit", []) or []):
+        if not isinstance(raw_entry, dict):
+            continue
+        if raw_entry.get("mode") not in {"trusted_internal", "attested_external"}:
+            continue
+        timestamp = str(raw_entry.get("timestamp", "")).strip()
+        if timestamp:
+            return timestamp
+    return ""
+
+
+def _preserve_fresh_assessment_on_reconcile(
+    payload: dict[str, Any],
+    *,
+    previous_last_scan: str,
+    latest_trusted_import_ts: str,
+) -> bool:
+    """Suppress immediate re-staling after a fresh trusted review import.
+
+    A scan that runs directly after a trusted review import is reconciling the
+    issue inventory up to the code state that was just reviewed. If the
+    assessment was imported after the previous scan, we should not immediately
+    invalidate it based on that older scan delta.
+    """
+    if previous_last_scan == "" or latest_trusted_import_ts == "":
+        return False
+    if latest_trusted_import_ts <= previous_last_scan:
+        return False
+    assessed_at = str(payload.get("assessed_at", "")).strip()
+    if assessed_at == "":
+        return False
+    return assessed_at >= latest_trusted_import_ts
+
+
 def _mark_stale_on_mechanical_change(
     state: StateModel,
     *,
     changed_detectors: set[str],
     now: str,
+    previous_last_scan: str,
 ) -> None:
     """Mark subjective assessments stale when mechanical issues change.
 
@@ -73,6 +111,7 @@ def _mark_stale_on_mechanical_change(
     if not affected_dims:
         return
 
+    latest_trusted_import_ts = _latest_trusted_assessment_import_timestamp(state)
     for dimension in sorted(affected_dims):
         if dimension not in assessments:
             continue
@@ -81,6 +120,12 @@ def _mark_stale_on_mechanical_change(
             continue
         # Don't overwrite if already stale
         if payload.get("needs_review_refresh"):
+            continue
+        if _preserve_fresh_assessment_on_reconcile(
+            payload,
+            previous_last_scan=previous_last_scan,
+            latest_trusted_import_ts=latest_trusted_import_ts,
+        ):
             continue
         payload["needs_review_refresh"] = True
         payload["refresh_reason"] = "mechanical_issues_changed"
@@ -100,7 +145,10 @@ class MergeScanOptions:
     codebase_metrics: dict[str, Any] | None = None
     include_slow: bool = True
     ignore: list[str] | None = None
+    ignore_metadata: dict[str, Any] | None = None
     subjective_integrity_target: float | None = None
+    project_root: str | None = None
+    zone_map: Any | None = None
 
 
 def merge_scan(
@@ -110,8 +158,12 @@ def merge_scan(
 ) -> ScanDiff:
     """Merge a fresh scan into existing state and return a diff summary."""
     ensure_state_defaults(state)
+    for issue in current_issues:
+        if isinstance(issue, dict):
+            ensure_work_item_semantics(issue)
     resolved_options = options or MergeScanOptions()
 
+    previous_last_scan = str(state.get("last_scan", "") or "")
     now = utc_now()
     _record_scan_metadata(
         state,
@@ -128,11 +180,16 @@ def merge_scan(
         codebase_metrics=resolved_options.codebase_metrics,
     )
 
-    existing = state["issues"]
+    existing = state["work_items"]
     ignore_patterns = (
         resolved_options.ignore
         if resolved_options.ignore is not None
         else state.get("config", {}).get("ignore", [])
+    )
+    ignore_metadata = (
+        resolved_options.ignore_metadata
+        if resolved_options.ignore_metadata is not None
+        else state.get("config", {}).get("ignore_metadata", {})
     )
     current_ids, new_count, reopened_count, current_by_detector, ignored_count, upsert_changed = (
         upsert_issues(
@@ -141,6 +198,7 @@ def merge_scan(
             ignore_patterns,
             now,
             lang=resolved_options.lang,
+            ignore_metadata=ignore_metadata,
         )
     )
 
@@ -152,6 +210,9 @@ def merge_scan(
         if resolved_options.potentials is not None
         else None
     )
+    confirmed_detectors = set(current_by_detector)
+    if ran_detectors is not None:
+        confirmed_detectors.update(ran_detectors)
     suspect_detectors = find_suspect_detectors(
         existing,
         current_by_detector,
@@ -166,13 +227,19 @@ def merge_scan(
         lang=resolved_options.lang,
         scan_path=resolved_options.scan_path,
         exclude=resolved_options.exclude,
+        project_root=resolved_options.project_root,
+        zone_map=resolved_options.zone_map,
+        confirmed_detectors=confirmed_detectors,
     )
 
     # Mark subjective assessments stale when mechanical issues changed.
     changed_detectors = upsert_changed | resolve_changed
     if changed_detectors:
         _mark_stale_on_mechanical_change(
-            state, changed_detectors=changed_detectors, now=now,
+            state,
+            changed_detectors=changed_detectors,
+            now=now,
+            previous_last_scan=previous_last_scan,
         )
 
     _recompute_stats(

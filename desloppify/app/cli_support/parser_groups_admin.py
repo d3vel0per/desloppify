@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 
-from desloppify.languages import get_lang
+from desloppify.app.commands.helpers.lang import load_lang_config
 from .parser_groups_admin_review import _add_review_parser  # noqa: F401 (re-export)
 
 logger = logging.getLogger(__name__)
@@ -90,11 +90,22 @@ def _add_config_parser(sub) -> None:
     c_unset.add_argument("config_key", type=str, help="Config key name")
 
 
+def _add_directives_parser(sub) -> None:
+    p = sub.add_parser("directives", help="View/set agent directives for phase transitions")
+    d_sub = p.add_subparsers(dest="directives_action")
+    d_sub.add_parser("show", help="Show all configured directives")
+    d_set = d_sub.add_parser("set", help="Set a directive for a lifecycle phase")
+    d_set.add_argument("phase", type=str, help="Lifecycle phase name")
+    d_set.add_argument("message", type=str, help="Message to show at this transition")
+    d_unset = d_sub.add_parser("unset", help="Remove a directive for a lifecycle phase")
+    d_unset.add_argument("phase", type=str, help="Lifecycle phase name")
+
+
 def _fixer_help_lines(langs: list[str]) -> list[str]:
     fixer_help_lines: list[str] = []
     for lang_name in langs:
         try:
-            fixer_names = sorted(get_lang(lang_name).fixers.keys())
+            fixer_names = sorted(load_lang_config(lang_name).fixers.keys())
         except (ImportError, ValueError, TypeError, AttributeError) as exc:
             logger.debug("Failed to load fixer metadata for %s: %s", lang_name, exc)
             fixer_help_lines.append(
@@ -168,6 +179,8 @@ def _add_dev_parser(sub) -> None:
     )
     d_scaffold.set_defaults(wire_pyproject=True)
 
+    dev_sub.add_parser("test-hermes", help="Test Hermes model switching (switch and switch back)")
+
 
 def _add_langs_parser(sub) -> None:
     sub.add_parser("langs", help="List all available language plugins with depth and tools")
@@ -182,6 +195,19 @@ def _add_update_skill_parser(sub) -> None:
         "interface",
         nargs="?",
         default=None,
-        help="Agent interface (amp, claude, codex, cursor, copilot, windsurf, gemini, opencode). "
+        help="Agent interface (amp, claude, codex, cursor, copilot, windsurf, gemini, hermes, droid, opencode, qwen, rovodev). "
         "Auto-detected on updates if omitted.",
+    )
+
+
+def _add_setup_parser(sub) -> None:
+    p = sub.add_parser(
+        "setup",
+        help="Install desloppify skill globally for AI coding assistants",
+    )
+    p.add_argument(
+        "--interface",
+        default=None,
+        choices=["amp", "claude", "codex", "gemini", "opencode", "qwen", "rovodev"],
+        help="Install for a specific interface only",
     )

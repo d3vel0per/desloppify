@@ -1,6 +1,6 @@
 # Languages
 
-Desloppify supports 28 languages through a plugin system with two tiers: **full plugins** (6) with hand-written detectors and subjective review, and **generic plugins** (22) that wrap external linters and optionally use tree-sitter for AST analysis.
+Desloppify supports 29 languages through a plugin system with two tiers: **full plugins** (8) with hand-written detectors and subjective review, and **generic plugins** (21) that wrap external linters and optionally use tree-sitter for AST analysis.
 
 ## Full Plugins
 
@@ -11,9 +11,13 @@ These have custom detectors, language-specific smell analysis, subjective review
 | **Python** | `python/` | AST smell detection, ruff/bandit adapters, import-linter, unused detection, security, auto-fix |
 | **TypeScript** | `typescript/` | React-aware detectors, knip adapter, 7 auto-fixers, props/exports/concerns analysis |
 | **C#/.NET** | `csharp/` | Structural + coupling + security, dotnet-based dep analysis |
+| **C/C++** | `cxx/` | `compile_commands.json` primary dep analysis, `Makefile` best-effort fallback, cppcheck/clang-tidy surfaces, tree-sitter structural signals |
 | **Dart** | `dart/` | Flutter-aware, pubspec integration, test coverage mapping |
 | **GDScript** | `gdscript/` | Godot scene-aware, tree-sitter phases, shared framework helpers |
 | **Go** | `go/` | golangci-lint + go vet adapters, regex function extraction, test coverage mapping |
+| **Rust** | `rust/` | Clippy/rustdoc best-practice phases, module-aware dep graph, inline + integration test coverage |
+
+For C/C++ setup requirements for a full tool-backed scan, see `cxx/README.md`.
 
 Example: `python/` — see `python/__init__.py` for the full plugin registration flow (`register_full_plugin(...)`) with 15+ detector phases, custom extractors, security hooks, and review guidance.
 
@@ -23,7 +27,6 @@ These are single-file plugins (~20-40 lines) that call `generic_lang()` with ext
 
 | Language | Path | Tools | Tree-sitter |
 |----------|------|-------|-------------|
-| Rust | `rust/` | cargo clippy, cargo check | functions, imports, structs |
 | Ruby | `ruby/` | rubocop | functions, methods, classes, imports |
 | Java | `java/` | checkstyle | functions, constructors, classes, imports |
 | Kotlin | `kotlin/` | ktlint, detekt | functions, classes, imports |
@@ -33,7 +36,6 @@ These are single-file plugins (~20-40 lines) that call `generic_lang()` with ext
 | Elixir | `elixir/` | credo | functions, imports |
 | Haskell | `haskell/` | hlint | functions, imports |
 | JavaScript | `javascript/` | eslint | functions, methods, classes, imports |
-| C/C++ | `cxx/` | cppcheck | functions, classes, includes |
 | Bash | `bash/` | shellcheck | functions, source imports |
 | Lua | `lua/` | luacheck | functions, imports |
 | Perl | `perl/` | perlcritic | subroutines, imports |
@@ -45,8 +47,9 @@ These are single-file plugins (~20-40 lines) that call `generic_lang()` with ext
 | Erlang | `erlang/` | dialyzer | functions, imports |
 | OCaml | `ocaml/` | ocaml compiler | functions, modules, imports |
 | F# | `fsharp/` | dotnet build | functions, imports |
+| Julia | `julia/` | JuliaFormatter | functions, imports |
 
-Example: `rust/__init__.py` — wraps cargo clippy + cargo check, adds Rust-specific zone rules and test coverage hooks.
+Example: `ruby/__init__.py` — wraps rubocop and tree-sitter import/function support as a generic plugin.
 
 ## What Each Tier Gets
 
@@ -78,7 +81,7 @@ All of the above, plus:
 
 ## The Difference
 
-A generic Rust plugin runs cargo clippy and gets tree-sitter analysis — that covers most of what you need. A full Python plugin has 15+ hand-written detector phases that understand Python-specific patterns like mutable class variables, `lru_cache` on methods with mutable args, subprocess calls without timeouts, naive regex backtracking, and dozens more. It has auto-fixers that can rewrite imports. It has subjective review dimensions tuned for Python conventions.
+A full Rust plugin combines official toolchain guidance from Clippy and rustdoc with Rust-specific graphing, review guidance, and coverage hooks. A full Python plugin has 15+ hand-written detector phases that understand Python-specific patterns like mutable class variables, `lru_cache` on methods with mutable args, subprocess calls without timeouts, naive regex backtracking, and dozens more. It has auto-fixers that can rewrite imports. It has subjective review dimensions tuned for Python conventions.
 
 The generic system is the right starting point for any language. Only invest in a full plugin when you need detectors that understand language idioms beyond what AST pattern matching and external linters can catch.
 
@@ -87,7 +90,7 @@ The generic system is the right starting point for any language. Only invest in 
 Create `languages/<name>/__init__.py`:
 
 ```python
-from desloppify.languages._framework.generic import generic_lang
+from desloppify.languages._framework.generic_support.core import generic_lang
 from desloppify.languages._framework.treesitter.specs.specs import MY_SPEC  # if available
 
 generic_lang(

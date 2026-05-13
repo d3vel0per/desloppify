@@ -50,6 +50,23 @@ def test_resolve_cluster_name_to_member_ids():
     assert result == ["a", "b"]
 
 
+def test_resolve_cluster_name_with_only_step_refs_returns_empty():
+    """Step refs are traceability metadata, not membership — cluster resolves empty."""
+    plan = _plan_with_queue("a", "b", "c")
+    plan["clusters"] = {
+        "my-cluster": {
+            "action_steps": [
+                {"title": "Refs", "issue_refs": ["a", "b"]},
+                {"title": "Deduped refs", "issue_refs": ["b", " ", "c"]},
+            ]
+        },
+    }
+    state = _state_with_issues("a", "b", "c")
+
+    result = resolve_ids_from_patterns(state, ["my-cluster"], plan=plan)
+    assert result == []
+
+
 def test_resolve_mix_of_cluster_and_issue():
     """Cluster name + issue pattern resolve together."""
     plan = _plan_with_queue("a", "b", "c")
@@ -136,6 +153,19 @@ def testresolve_target_empty_cluster():
     plan["clusters"] = {"empty": {"issue_ids": []}}
 
     assert resolve_target(plan, "empty", "before") == "empty"
+
+
+def testresolve_target_with_only_step_refs_falls_back_to_cluster_name():
+    """Step refs are not membership — empty cluster falls back to cluster name."""
+    plan = _plan_with_queue("x", "a", "b", "y")
+    plan["clusters"] = {
+        "steps-only": {
+            "action_steps": [{"title": "Tracked refs", "issue_refs": ["a", "b"]}],
+        }
+    }
+
+    assert resolve_target(plan, "steps-only", "before") == "steps-only"
+    assert resolve_target(plan, "steps-only", "after") == "steps-only"
 
 
 # ---------------------------------------------------------------------------

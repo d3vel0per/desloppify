@@ -19,12 +19,12 @@ import desloppify.engine.planning.scan as planning_scan_mod
 import desloppify.languages as languages_mod
 import desloppify.languages.framework as public_framework_mod
 import desloppify.languages._framework as framework_root_mod
-import desloppify.languages._framework.commands_base_registry as registry_cmd_mod
-import desloppify.languages._framework.commands_base_scaffold as scaffold_mod
-import desloppify.languages._framework.generic_capabilities as capabilities_mod
-import desloppify.languages._framework.generic_registration as registration_mod
-import desloppify.languages._framework.registration as framework_registration_mod
-import desloppify.languages._framework.runtime_accessors as accessors_mod
+import desloppify.languages._framework.commands.registry as registry_cmd_mod
+import desloppify.languages._framework.commands.scaffold as scaffold_mod
+import desloppify.languages._framework.generic_support.capabilities as capabilities_mod
+import desloppify.languages._framework.generic_support.registration as registration_mod
+import desloppify.languages._framework.registry.registration as framework_registration_mod
+import desloppify.languages._framework.runtime_support.accessors as accessors_mod
 import desloppify.languages._framework.treesitter._specs as treesitter_specs_legacy_mod
 import desloppify.languages._framework.treesitter.analysis.cohesion as treesitter_cohesion_mod
 import desloppify.languages._framework.treesitter.imports.cache as treesitter_cache_mod
@@ -81,17 +81,17 @@ def test_public_framework_facade_exposes_operational_accessors() -> None:
     assert "Public framework facade" in source
     assert callable(public_framework_mod.load_all)
     assert callable(public_framework_mod.make_lang_config)
+    assert callable(public_framework_mod.reset_script_import_caches)
     assert hasattr(public_framework_mod, "registry_state")
 
 
 def test_languages_registry_surface_keeps_legacy_exports_compat_only() -> None:
     source = inspect.getsource(languages_mod)
-    assert "registration api plus compatibility exports" in source.lower()
-    assert "compatibility owner" in source.lower()
-    assert "removal target" in source.lower()
+    assert "language registration api focused on canonical framework boundaries" in source.lower()
     assert "desloppify.languages.framework" in source
+    assert "__getattr__" not in source
     assert "registry_state" not in languages_mod.__all__
-    assert hasattr(languages_mod, "registry_state")
+    assert not hasattr(languages_mod, "registry_state")
 
 
 def test_langs_command_uses_public_framework_facade() -> None:
@@ -476,6 +476,7 @@ class _AccessorHarness(accessors_mod.LangRunStateAccessors):
             zone_map=None,
             dep_graph=None,
             complexity_map={},
+            runtime_cache={},
             review_cache={},
             review_max_age_days=30,
             runtime_settings={},
@@ -499,6 +500,7 @@ def test_runtime_accessors_cover_state_and_default_resolution() -> None:
     run.zone_map = {"src/a.py": "production"}
     run.dep_graph = {"src/a.py": {"imports": set(), "importers": set()}}
     run.complexity_map = {"src/a.py": 4.2}
+    run.runtime_cache = {"framework": {"present": True}}
     run.review_cache = {"src/a.py": {"score": 92}}
     run.review_max_age_days = "60"
     run.runtime_settings = {"flag": {"x": 9}}
@@ -511,6 +513,7 @@ def test_runtime_accessors_cover_state_and_default_resolution() -> None:
     assert run.zone_map["src/a.py"] == "production"
     assert run.dep_graph["src/a.py"]["imports"] == set()
     assert run.complexity_map["src/a.py"] == 4.2
+    assert run.runtime_cache["framework"]["present"] is True
     assert run.review_cache["src/a.py"]["score"] == 92
     assert run.review_max_age_days == 60
     assert run.runtime_settings["flag"] == {"x": 9}

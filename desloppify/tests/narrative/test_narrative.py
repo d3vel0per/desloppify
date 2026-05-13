@@ -4,29 +4,11 @@ from __future__ import annotations
 
 from desloppify.intelligence.narrative._constants import _FEEDBACK_URL, STRUCTURAL_MERGE
 from desloppify.intelligence.narrative.core import (
-    NarrativeContext,
     _count_open_by_detector,
-    compute_narrative,
 )
 from desloppify.intelligence.narrative.dimensions import _analyze_debt
-from desloppify.intelligence.narrative.headline import compute_headline
 from desloppify.intelligence.narrative.phase import detect_milestone, detect_phase
 from desloppify.intelligence.narrative.reminders import compute_reminders
-from desloppify.intelligence.narrative.strategy_engine import (
-    compute_fixer_leverage as _compute_fixer_leverage,
-)
-from desloppify.intelligence.narrative.strategy_engine import (
-    compute_lanes as _compute_lanes,
-)
-from desloppify.intelligence.narrative.strategy_engine import (
-    compute_strategy as _compute_strategy,
-)
-from desloppify.intelligence.narrative.strategy_engine import (
-    compute_strategy_hint as _compute_strategy_hint,
-)
-from desloppify.intelligence.narrative.strategy_engine import (
-    open_files_by_detector as _open_files_by_detector,
-)
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -219,6 +201,16 @@ class TestDetectPhase:
             _history_entry(strict_score=75.3),
         ]
         assert detect_phase(history, 75.3) == "stagnation"
+
+    def test_score_change_resets_stagnation_streak(self):
+        """Older stable scores do not count toward the current plateau."""
+        history = [
+            _history_entry(strict_score=94.5),
+            _history_entry(strict_score=94.5),
+            _history_entry(strict_score=95.8),
+        ]
+
+        assert detect_phase(history, 95.8) != "stagnation"
 
     def test_stagnation_requires_three_scans(self):
         """Only two scans with same score is not stagnation."""

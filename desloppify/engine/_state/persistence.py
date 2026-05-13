@@ -4,15 +4,20 @@ from __future__ import annotations
 
 import contextlib
 import errno
-import fcntl
 import json
 import logging
+import os
 import shutil
 import sys
 import time
 from collections.abc import Generator
 from pathlib import Path
 from typing import cast
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 
 from desloppify.base.exception_sets import PLAN_LOAD_EXCEPTIONS
 __all__ = [
@@ -49,6 +54,12 @@ STATE_FILE = _STATE_FILE_SENTINEL
 
 from desloppify.engine._state import _recompute_stats
 
+_LOCK_RETRY_ERRNOS = {
+    errno.EACCES,
+    errno.EAGAIN,
+    getattr(errno, "EDEADLK", errno.EACCES),
+}
+
 
 def _default_state_file() -> Path:
     """Resolve the default state path, honoring runtime context overrides.
@@ -58,6 +69,30 @@ def _default_state_file() -> Path:
     if STATE_FILE is not _STATE_FILE_SENTINEL:
         return Path(STATE_FILE)
     return get_state_file()
+
+
+def _acquire_state_lock(lock_fd: int) -> None:
+    if sys.platform == "win32":
+        import msvcrt
+
+        msvcrt.locking(lock_fd, msvcrt.LK_NBLCK, 1)
+        return
+
+    import fcntl
+
+    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _release_state_lock(lock_fd: int) -> None:
+    if sys.platform == "win32":
+        import msvcrt
+
+        msvcrt.locking(lock_fd, msvcrt.LK_UNLCK, 1)
+        return
+
+    import fcntl
+
+    fcntl.flock(lock_fd, fcntl.LOCK_UN)
 
 
 def _load_json(path: Path) -> dict[str, object]:
@@ -125,6 +160,12 @@ def load_state(path: Path | None = None) -> StateModel:
     """Load state from disk, or return empty state on missing/corruption."""
     state_path = path or _default_state_file()
     if not state_path.exists():
+        plan_path = plan_path_for_state(state_path)
+        if plan_path.exists():
+            print(
+                f"  ⚠ State file missing ({state_path.name}); attempting recovery from {plan_path.name}.",
+                file=sys.stderr,
+            )
         return _reconstruct_from_saved_plan_if_available(state_path, empty_state())
 
     try:
@@ -257,7 +298,11 @@ def save_state(
     state_path = path or _default_state_file()
     state_path.parent.mkdir(parents=True, exist_ok=True)
 
-    content = json.dumps(state, indent=2, default=json_default) + "\n"
+    serialized_state = {
+        key: value for key, value in state.items() if key != "issues"
+    }
+    serialized_state["work_items"] = dict((state.get("work_items") or state.get("issues", {})))
+    content = json.dumps(serialized_state, indent=2, default=json_default) + "\n"
 
     if state_path.exists():
         backup = state_path.with_suffix(".json.bak")
@@ -292,26 +337,24 @@ def state_lock(
     Usage::
 
         with state_lock(state_file) as state:
-            state["issues"]["foo"] = "fixed"
+            state["work_items"]["foo"] = "fixed"
         # state is saved automatically on clean exit
     """
     state_path = path or _default_state_file()
     lock_path = state_path.with_suffix(".json.lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
 
-    lock_fd = open(lock_path, "w")  # noqa: SIM115
+    lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR)
     try:
         deadline = time.monotonic() + timeout
         while True:
             try:
-                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                _acquire_state_lock(lock_fd)
                 break
             except OSError as exc:
-                if exc.errno not in (errno.EACCES, errno.EAGAIN):
-                    lock_fd.close()
+                if exc.errno not in _LOCK_RETRY_ERRNOS:
                     raise
                 if time.monotonic() >= deadline:
-                    lock_fd.close()
                     raise TimeoutError(
                         f"Could not acquire state lock within {timeout}s. "
                         "Another desloppify command may be running."
@@ -328,7 +371,8 @@ def state_lock(
         )
     finally:
         try:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            _release_state_lock(lock_fd)
         except OSError:
             pass
-        lock_fd.close()
+        with contextlib.suppress(OSError):
+            os.close(lock_fd)

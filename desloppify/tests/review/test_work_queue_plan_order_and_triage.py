@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from desloppify.engine._plan.refresh_lifecycle import carry_forward_subjective_review
 from desloppify.engine.planning.queue_policy import (
     build_backlog_queue,
     build_execution_queue,
@@ -120,12 +121,13 @@ def test_plan_ordered_stale_subjective_gated_with_objective_backlog():
         }
     }
 
-    # Without plan: stale subjective item is gated
+    # Without an explicit queue, pre-triage objective work still blocks stale
+    # subjective review items from surfacing.
     queue_no_plan = build_work_queue(state, count=None, include_subjective=True)
     subj_no_plan = [
         i["id"] for i in queue_no_plan["items"] if i["id"].startswith("subjective::")
     ]
-    assert len(subj_no_plan) == 0
+    assert subj_no_plan == []
 
     # With plan that includes the stale dim in queue_order: still gated
     plan = empty_plan()
@@ -136,6 +138,11 @@ def test_plan_ordered_stale_subjective_gated_with_objective_backlog():
         "smells::src/c.py::x",
         "smells::src/d.py::x",
     ]
+    plan["plan_start_scores"] = {"strict": 75.0}
+    plan["refresh_state"] = {
+        "lifecycle_phase": "execute",
+        "postflight_scan_completed_at_scan_count": 1,
+    }
     queue_with_plan = build_work_queue(
         state, count=None, include_subjective=True, plan=plan,
     )
@@ -146,8 +153,8 @@ def test_plan_ordered_stale_subjective_gated_with_objective_backlog():
     assert len(subj_with_plan) == 0
 
 
-def test_force_visible_subjective_bypasses_endgame_gate():
-    """Escalated subjective reruns should remain visible with objective backlog."""
+def test_legacy_force_visible_subjective_is_ignored_during_execute():
+    """Legacy force-visible data must not surface subjective work during execute."""
     from desloppify.engine._plan.schema import empty_plan
 
     state = _state(
@@ -173,17 +180,18 @@ def test_force_visible_subjective_bypasses_endgame_gate():
 
     plan = empty_plan()
     plan["queue_order"] = ["subjective::naming_quality", "smells::src/a.py::x"]
+    plan["plan_start_scores"] = {"strict": 75.0}
+    plan["refresh_state"] = {
+        "lifecycle_phase": "execute",
+        "postflight_scan_completed_at_scan_count": 1,
+    }
     plan["subjective_defer_meta"] = {
         "force_visible_ids": ["subjective::naming_quality"],
     }
 
     queue = build_work_queue(state, count=None, include_subjective=True, plan=plan)
     ids = [item["id"] for item in queue["items"]]
-    assert "subjective::naming_quality" in ids
-    assert "smells::src/a.py::x" in ids
-    assert plan["subjective_defer_meta"]["force_visible_ids"] == [
-        "subjective::naming_quality"
-    ]
+    assert ids == ["smells::src/a.py::x"]
 
 
 def test_triage_pending_does_not_unhide_stale_subjective_items():
@@ -235,6 +243,11 @@ def test_triage_pending_does_not_unhide_stale_subjective_items():
         "smells::src/a.py::x",
         "smells::src/b.py::x",
     ]
+    plan["plan_start_scores"] = {"strict": 75.0}
+    plan["refresh_state"] = {
+        "lifecycle_phase": "execute",
+        "postflight_scan_completed_at_scan_count": 1,
+    }
 
     queue = build_work_queue(
         state, count=None, include_subjective=True, plan=plan,
@@ -246,23 +259,227 @@ def test_triage_pending_does_not_unhide_stale_subjective_items():
     assert "subjective::error_consistency" not in ids
 
 
-def test_force_visible_triage_stage_bypasses_objective_gate():
-    """Escalated triage stages should surface even while objective work exists."""
+def test_legacy_force_visible_triage_stage_is_ignored_during_execute():
+    """Legacy triage-force data must not surface triage during execute."""
     from desloppify.engine._plan.schema import empty_plan
 
     state = _state([_issue("smells::src/a.py::x", detector="smells", tier=3)])
     plan = empty_plan()
     plan["queue_order"] = ["triage::observe", "smells::src/a.py::x"]
+    plan["plan_start_scores"] = {"strict": 75.0}
+    plan["refresh_state"] = {
+        "lifecycle_phase": "execute",
+        "postflight_scan_completed_at_scan_count": 1,
+    }
     plan["epic_triage_meta"] = {"triage_force_visible": True}
 
     queue = build_work_queue(state, count=None, include_subjective=True, plan=plan)
     ids = [item["id"] for item in queue["items"]]
-    assert "triage::observe" in ids
-    assert "smells::src/a.py::x" in ids
+    assert ids == ["smells::src/a.py::x"]
 
 
-def test_execution_queue_hides_unplanned_state_issues():
-    """Execution queues should only surface work explicitly tracked by the plan."""
+def test_stale_triage_surfaces_observe_instead_of_empty_queue():
+    """When new review findings exist after triage, next should surface triage recovery."""
+    from desloppify.engine._plan.schema import empty_plan
+
+    review_issue = _issue(
+        "review::.::holistic::design_coherence::needs_triage",
+        detector="review",
+        tier=4,
+        confidence="high",
+        detail={"dimension": "design_coherence", "holistic": True},
+    )
+    state = _state([review_issue])
+    state["scan_count"] = 7
+
+    plan = empty_plan()
+    plan["queue_order"] = [review_issue["id"]]
+    plan["refresh_state"] = {
+        "lifecycle_phase": "plan",
+        "postflight_scan_completed_at_scan_count": 7,
+    }
+    plan["epic_triage_meta"] = {
+        "triaged_ids": ["review::.::holistic::older::already_triaged"],
+        "triage_stages": {
+            "observe": {"confirmed_at": "2026-03-13T14:00:00+00:00"},
+            "reflect": {"confirmed_at": "2026-03-13T14:01:00+00:00"},
+        },
+    }
+
+    queue = build_work_queue(state, count=None, include_subjective=True, plan=plan)
+    ids = [item["id"] for item in queue["items"]]
+    assert ids[0] == "triage::strategize"
+
+
+def test_postflight_synthetic_queue_keeps_objective_backlog_suppressed():
+    """Synthetic-only postflight work must not reactivate implicit execute mode."""
+    from desloppify.engine._plan.schema import empty_plan
+
+    state = _state(
+        [
+            _issue("smells::src/a.py::x", detector="smells", tier=3),
+            _issue("smells::src/b.py::x", detector="smells", tier=3),
+        ],
+        dimension_scores={
+            "Naming quality": {
+                "score": 82.0,
+                "strict": 82.0,
+                "failing": 1,
+                "detectors": {
+                    "subjective_assessment": {"dimension_key": "naming_quality"},
+                },
+            },
+            "Design coherence": {
+                "score": 73.0,
+                "strict": 73.0,
+                "failing": 1,
+                "detectors": {
+                    "subjective_assessment": {"dimension_key": "design_coherence"},
+                },
+            },
+        },
+    )
+    state["subjective_assessments"] = {
+        "naming_quality": {"score": 82.0},
+        "design_coherence": {
+            "score": 73.0,
+            "needs_review_refresh": True,
+            "stale_since": "2026-01-01T00:00:00+00:00",
+        },
+    }
+
+    plan = empty_plan()
+    plan["queue_order"] = ["workflow::communicate-score", "workflow::create-plan"]
+    plan["refresh_state"] = {"postflight_scan_completed_at_scan_count": 15}
+
+    queue = build_work_queue(
+        state, count=None, include_subjective=True, plan=plan,
+    )
+    ids = [item["id"] for item in queue["items"]]
+    assert all(fid.startswith("subjective::") for fid in ids)
+
+
+def test_explicit_planned_issue_bypasses_standalone_threshold_filter():
+    """Explicit queue_order items must still surface even when naturally filtered."""
+    from desloppify.engine._plan.schema import empty_plan
+
+    state = _state([
+        _issue(
+            "facade::src/a.py",
+            detector="facade",
+            file="src/a.py",
+            tier=2,
+            confidence="medium",
+        ),
+    ])
+    plan = empty_plan()
+    plan["queue_order"] = ["facade::src/a.py"]
+
+    queue = build_work_queue(state, count=None, include_subjective=True, plan=plan)
+
+    assert [item["id"] for item in queue["items"]] == ["facade::src/a.py"]
+
+
+def test_triaged_review_findings_stay_postflight_while_objective_work_remains():
+    """Completed triage should not mix review findings into execute."""
+    from desloppify.engine._plan.schema import empty_plan
+
+    state = _state(
+        [
+            _issue("smells::src/a.py::x", detector="smells", tier=3),
+            _issue(
+                "review::src/a.py::naming",
+                detector="review",
+                tier=1,
+                confidence="high",
+                detail={"dimension": "naming_quality"},
+            ),
+        ]
+    )
+    plan = empty_plan()
+    plan["plan_start_scores"] = {"strict": 80.0}
+    plan["queue_order"] = ["review::src/a.py::naming", "smells::src/a.py::x"]
+    plan["epic_triage_meta"] = {
+        "triaged_ids": ["review::src/a.py::naming"],
+        "last_completed_at": "2026-03-13T00:00:00+00:00",
+    }
+    plan["refresh_state"] = {"postflight_scan_completed_at_scan_count": 1}
+
+    queue = build_execution_queue(
+        state,
+        options=QueueBuildOptions(
+            count=None,
+            include_subjective=False,
+            plan=plan,
+        ),
+    )
+    ids = [item["id"] for item in queue["items"]]
+    assert ids == ["smells::src/a.py::x"]
+
+
+def test_postflight_assessment_precedes_review_findings():
+    """Postflight subjective reruns gate later review execution work."""
+    from desloppify.engine._plan.schema import empty_plan
+
+    state = _state(
+        [
+            _issue(
+                "review::src/a.py::naming",
+                detector="review",
+                tier=1,
+                confidence="high",
+                detail={"dimension": "naming_quality"},
+            ),
+            _issue(
+                "subjective_review::naming_quality",
+                detector="subjective_review",
+                tier=1,
+                confidence="high",
+                detail={"dimension": "naming_quality"},
+            ),
+        ],
+        dimension_scores={
+            "Naming quality": {
+                "score": 70.0,
+                "strict": 70.0,
+                "failing": 1,
+                "detectors": {
+                    "subjective_assessment": {"dimension_key": "naming_quality"},
+                },
+            },
+        },
+    )
+    state["subjective_assessments"] = {
+        "naming_quality": {
+            "score": 70.0,
+            "needs_review_refresh": True,
+            "stale_since": "2026-01-01T00:00:00+00:00",
+        }
+    }
+    plan = empty_plan()
+    plan["plan_start_scores"] = {"strict": 80.0}
+    plan["epic_triage_meta"] = {
+        "triaged_ids": ["review::src/a.py::naming"],
+        "last_completed_at": "2026-03-13T00:00:00+00:00",
+    }
+    plan["refresh_state"] = {"postflight_scan_completed_at_scan_count": 1}
+
+    queue = build_execution_queue(
+        state,
+        options=QueueBuildOptions(
+            count=None,
+            include_subjective=True,
+            plan=plan,
+        ),
+    )
+    ids = [item["id"] for item in queue["items"]]
+    # Subjective dimension item is suppressed when review issues cover the
+    # same dimension — the assessment request alone surfaces.
+    assert ids == ["subjective_review::naming_quality"]
+
+
+def test_execution_queue_excludes_unplanned_objective_items():
+    """Unplanned objective items don't appear in execution — only planned items do."""
     from desloppify.engine._plan.schema import empty_plan
 
     state = _state(
@@ -286,8 +503,8 @@ def test_execution_queue_hides_unplanned_state_issues():
     assert ids == ["smells::src/a.py::planned"]
 
 
-def test_backlog_queue_excludes_plan_tracked_items():
-    """Backlog view should exclude work already tracked in the execution plan."""
+def test_backlog_queue_excludes_execution_objective_items():
+    """Backlog should exclude execution items and synthetic workflow helpers."""
     from desloppify.engine._plan.schema import empty_plan
 
     state = _state(
@@ -308,7 +525,68 @@ def test_backlog_queue_excludes_plan_tracked_items():
         ),
     )
     ids = [item["id"] for item in queue["items"]]
-    assert ids == ["smells::src/b.py::unplanned"]
+    assert "smells::src/a.py::planned" not in ids
+    assert "smells::src/b.py::unplanned" in ids
+    assert "workflow::run-scan" not in ids
+
+
+def test_unplanned_objective_items_dont_block_postflight():
+    """Unplanned objective items don't keep the system in EXECUTE phase.
+
+    When all planned work drains, unplanned objective items should not block
+    phase transitions to postflight work. The has_unplanned_objective_blockers
+    flag is still set for informational purposes.
+
+    The split only applies when the plan has at least one tracked objective
+    (i.e. post-triage). Pre-triage plans treat all objectives as planned.
+    """
+    from desloppify.engine._plan.schema import empty_plan
+
+    state = _state(
+        [
+            _issue("smells::src/a.py::planned", detector="smells"),
+            _issue("smells::src/b.py::unplanned", detector="smells"),
+        ],
+        dimension_scores={
+            "Naming quality": {
+                "score": 70.0,
+                "strict": 70.0,
+                "failing": 1,
+                "detectors": {
+                    "subjective_assessment": {"dimension_key": "naming_quality"},
+                },
+            },
+        },
+    )
+    state["subjective_assessments"] = {
+        "naming_quality": {
+            "score": 70.0,
+            "needs_review_refresh": True,
+            "stale_since": "2026-01-01T00:00:00+00:00",
+        }
+    }
+
+    # Plan has one tracked objective — simulates post-triage state
+    plan = empty_plan()
+    plan["plan_start_scores"] = {"strict": 75.0}
+    plan["queue_order"] = ["smells::src/a.py::planned"]
+    plan["refresh_state"] = {
+        "lifecycle_phase": "execute",
+        "postflight_scan_completed_at_scan_count": 1,
+    }
+
+    queue = build_execution_queue(
+        state,
+        options=QueueBuildOptions(
+            count=None,
+            include_subjective=True,
+            plan=plan,
+        ),
+    )
+    ids = [item["id"] for item in queue["items"]]
+    # Only planned item appears — unplanned item does NOT block
+    assert ids == ["smells::src/a.py::planned"]
+    assert "smells::src/b.py::unplanned" not in ids
 
 
 # ── Lifecycle filter runs after plan_presort ───────────
@@ -360,6 +638,9 @@ def test_skipped_objective_items_dont_block_subjective():
         "smells::src/c.py::x": {"reason": "deferred"},
         "smells::src/d.py::x": {"reason": "deferred"},
     }
+    plan["refresh_state"] = {
+        "postflight_scan_completed_at_scan_count": 1,
+    }
 
     queue = build_work_queue(
         state, count=None, include_subjective=True, plan=plan,
@@ -392,7 +673,13 @@ def test_wontfixed_issues_excluded_from_queue():
         ]
     )
 
-    queue = build_work_queue(state, count=None, include_subjective=False)
+    queue = build_backlog_queue(
+        state,
+        options=QueueBuildOptions(
+            count=None,
+            include_subjective=False,
+        ),
+    )
     ids = {item["id"] for item in queue["items"]}
     assert "a" in ids
     assert "d" in ids
@@ -471,7 +758,7 @@ def test_triage_stages_hidden_during_initial_reviews():
 
 
 def test_subjective_phase_precedes_score_and_triage_when_objective_drained():
-    """With no objective backlog, stale/under-target subjective reruns come first."""
+    """Subjective reruns stay ahead of workflow and triage once postflight begins."""
     state = _state(
         [],
         dimension_scores={
@@ -536,3 +823,99 @@ def test_triage_stages_sort_after_workflow_in_natural_ranking():
     wf_key = item_sort_key(workflow_item)
     tr_key = item_sort_key(triage_item)
     assert wf_key < tr_key, "workflow actions should sort before triage stages"
+
+
+def test_fresh_under_target_postflight_review_preempts_persisted_workflow() -> None:
+    """Fresh below-target postflight review surfaces before queued workflow items."""
+    state = _state(
+        [],
+        dimension_scores={
+            "Naming quality": {
+                "score": 82.0,
+                "strict": 82.0,
+                "failing": 0,
+                "checks": 1,
+                "detectors": {
+                    "subjective_assessment": {
+                        "dimension_key": "naming_quality",
+                        "placeholder": False,
+                    },
+                },
+            },
+        },
+    )
+    state["scan_count"] = 19
+    state["subjective_assessments"] = {
+        "naming_quality": {
+            "score": 82.0,
+            "placeholder": False,
+        }
+    }
+    plan = {
+        "queue_order": ["workflow::communicate-score", "workflow::create-plan"],
+        "queue_skipped": {},
+        "refresh_state": {
+            "postflight_scan_completed_at_scan_count": 19,
+            "lifecycle_phase": "plan",
+        },
+    }
+
+    queue = build_work_queue(state, count=None, include_subjective=True, plan=plan)
+    assert [item["id"] for item in queue["items"]] == ["subjective::naming_quality"]
+
+    plan["refresh_state"]["subjective_review_completed_at_scan_count"] = 19
+    queue = build_work_queue(state, count=None, include_subjective=True, plan=plan)
+    assert [item["id"] for item in queue["items"]] == [
+        "workflow::communicate-score",
+        "workflow::create-plan",
+    ]
+
+
+def test_force_rescan_carry_forward_keeps_below_target_review_suppressed() -> None:
+    state = _state(
+        [],
+        dimension_scores={
+            "Naming quality": {
+                "score": 82.0,
+                "strict": 82.0,
+                "failing": 0,
+                "checks": 1,
+                "detectors": {
+                    "subjective_assessment": {
+                        "dimension_key": "naming_quality",
+                        "placeholder": False,
+                    },
+                },
+            },
+        },
+    )
+    state["scan_count"] = 20
+    state["subjective_assessments"] = {
+        "naming_quality": {
+            "score": 82.0,
+            "placeholder": False,
+        }
+    }
+    plan = {
+        "queue_order": ["workflow::communicate-score", "workflow::create-plan"],
+        "queue_skipped": {},
+        "refresh_state": {
+            "postflight_scan_completed_at_scan_count": 19,
+            "subjective_review_completed_at_scan_count": 19,
+            "lifecycle_phase": "plan",
+        },
+    }
+
+    changed = carry_forward_subjective_review(
+        plan,
+        old_postflight_scan_count=19,
+        new_scan_count=20,
+    )
+    plan["refresh_state"]["postflight_scan_completed_at_scan_count"] = 20
+
+    assert changed is True
+    queue = build_work_queue(state, count=None, include_subjective=True, plan=plan)
+    assert [item["id"] for item in queue["items"]] == [
+        "workflow::communicate-score",
+        "workflow::create-plan",
+    ]

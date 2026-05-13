@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -11,18 +12,20 @@ from typing import Any
 
 from desloppify.base.discovery.file_paths import safe_write_text
 from desloppify.base.output.terminal import colorize
+from desloppify.engine.plan_triage import compute_triage_progress
 
 from ..services import TriageServices
-from ..validation.core import (
-    _analyze_reflect_issue_accounting,
-    _validate_reflect_issue_accounting,
+from ..validation.organize_policy import validate_organize_against_reflect_ledger
+from ..validation.reflect_accounting import (
+    analyze_reflect_issue_accounting,
+    display_reflect_issue_tokens,
+    validate_reflect_accounting,
 )
 from .codex_runner import TriageStageRunResult, run_triage_stage
 from .orchestrator_codex_observe import run_observe
 from .orchestrator_codex_pipeline_context import StageRunContext
 from .orchestrator_codex_sense import run_sense_check
 from .stage_prompts import build_stage_prompt
-from ..validation.core import _missing_stage_prerequisite
 from .stage_prompts_instruction_shared import PromptMode
 
 
@@ -58,6 +61,21 @@ def _record_observe_report(
     cmd_stage_observe(record_args, services=services)
 
 
+def _record_strategize_report(
+    report: str,
+    args: argparse.Namespace,
+    services: TriageServices,
+) -> None:
+    from ..stages.commands import cmd_stage_strategize
+
+    record_args = argparse.Namespace(
+        stage="strategize",
+        report=report,
+        state=getattr(args, "state", None),
+    )
+    cmd_stage_strategize(record_args, services=services)
+
+
 def _record_reflect_report(
     report: str,
     args: argparse.Namespace,
@@ -84,11 +102,16 @@ def _record_sense_check_report(
         stage="sense-check",
         report=report,
         state=getattr(args, "state", None),
+        value_targets=getattr(args, "sense_check_value_targets", None),
     )
     cmd_stage_sense_check(record_args, services=services)
 
 
 DEFAULT_STAGE_HANDLERS: dict[str, StageHandler] = {
+    "strategize": StageHandler(
+        record_report=_record_strategize_report,
+        prompt_mode="output_only",
+    ),
     "observe": StageHandler(
         run_parallel=lambda context: run_observe(
             si=context.triage_input,
@@ -99,6 +122,11 @@ DEFAULT_STAGE_HANDLERS: dict[str, StageHandler] = {
             timeout_seconds=context.timeout_seconds,
             dry_run=context.dry_run,
             append_run_log=context.append_run_log,
+            strategist_briefing=(
+                context.plan.get("epic_triage_meta", {}).get("strategist_briefing", {})
+                if isinstance(context.plan.get("epic_triage_meta", {}), dict)
+                else {}
+            ),
         ),
         record_report=_record_observe_report,
     ),
@@ -124,6 +152,7 @@ DEFAULT_STAGE_HANDLERS: dict[str, StageHandler] = {
             apply_updates=True,
             reload_plan=context.services.load_plan,
             append_run_log=context.append_run_log,
+            state=context.state,
         ),
         record_report=_record_sense_check_report,
     ),
@@ -144,14 +173,25 @@ class StageExecutionDependencies:
     ]
 
 
+@dataclass(frozen=True)
+class StageExecutionResult:
+    """Explicit outcome model for one stage-execution step."""
+
+    status: str
+    payload: dict[str, Any]
+    used_parallel: bool = False
+    output_file: Path | None = None
+    elapsed_seconds: int | None = None
+
+
 def default_stage_execution_dependencies() -> StageExecutionDependencies:
     """Construct the default stage execution dependency set."""
     return StageExecutionDependencies(
         build_stage_prompt=build_stage_prompt,
         run_triage_stage=run_triage_stage,
         read_stage_output=read_stage_output,
-        analyze_reflect_issue_accounting=_analyze_reflect_issue_accounting,
-        validate_reflect_issue_accounting=_validate_reflect_issue_accounting,
+        analyze_reflect_issue_accounting=analyze_reflect_issue_accounting,
+        validate_reflect_issue_accounting=validate_reflect_accounting,
     )
 
 
@@ -168,6 +208,7 @@ def stage_report_recorded(plan: Mapping[str, Any], stage: str) -> bool:
 def preflight_stage(
     *,
     stage: str,
+    prompt_mode: PromptMode = "output_only",
     plan: Mapping[str, Any],
     triage_input: Any,
     dry_run: bool,
@@ -185,7 +226,8 @@ def preflight_stage(
 
     if stage == "sense-check":
         stages = plan.get("epic_triage_meta", {}).get("triage_stages", {})
-        if _missing_stage_prerequisite(stages, flow="sense-check") is None:
+        progress = compute_triage_progress(stages)
+        if "sense-check" in stages or progress.current_stage == "sense-check":
             return True, None
         reason = "enrich_not_confirmed"
         append_run_log(f"stage-preflight-failed stage={stage} reason={reason}")
@@ -193,28 +235,45 @@ def preflight_stage(
 
     if stage != "organize":
         return True, None
-    reflect_report = str(
-        plan.get("epic_triage_meta", {})
-        .get("triage_stages", {})
-        .get("reflect", {})
-        .get("report", "")
-    )
+    stages = plan.get("epic_triage_meta", {}).get("triage_stages", {})
+    reflect_report = str(stages.get("reflect", {}).get("report", ""))
     accounting_ok, _cited, missing_ids, duplicate_ids = validate_reflect_issue_accounting(
         report=reflect_report,
-        valid_ids=set(getattr(triage_input, "open_issues", {}).keys()),
+        valid_ids=set(
+            getattr(triage_input, "review_issues", getattr(triage_input, "open_issues", {})).keys()
+        ),
     )
-    if accounting_ok:
+    if not accounting_ok:
+        reason_parts: list[str] = []
+        if missing_ids:
+            reason_parts.append(f"missing={len(missing_ids)}")
+        if duplicate_ids:
+            reason_parts.append(f"duplicates={len(duplicate_ids)}")
+        reason = "reflect_accounting_invalid"
+        if reason_parts:
+            reason = f"{reason}({' '.join(reason_parts)})"
+        append_run_log(f"stage-preflight-failed stage={stage} reason={reason}")
+        return False, reason
+
+    # Self-record stages mutate plan state from within the subagent, so their
+    # postconditions cannot be required before launch. The organize command
+    # itself validates ledger/disposition alignment when it records the stage.
+    if prompt_mode == "self_record":
         return True, None
-    reason_parts: list[str] = []
-    if missing_ids:
-        reason_parts.append(f"missing={len(missing_ids)}")
-    if duplicate_ids:
-        reason_parts.append(f"duplicates={len(duplicate_ids)}")
-    reason = "reflect_accounting_invalid"
-    if reason_parts:
-        reason = f"{reason}({' '.join(reason_parts)})"
-    append_run_log(f"stage-preflight-failed stage={stage} reason={reason}")
-    return False, reason
+
+    # Output-only organize paths may rely on pre-applied plan mutations.
+    ledger_mismatches = validate_organize_against_reflect_ledger(
+        plan=dict(plan), stages=stages,
+    )
+    if ledger_mismatches:
+        mismatch_types = set()
+        for m in ledger_mismatches:
+            mismatch_types.add(m.expected_decision)
+        reason = f"reflect_ledger_mismatch(count={len(ledger_mismatches)} types={','.join(sorted(mismatch_types))})"
+        append_run_log(f"stage-preflight-failed stage={stage} reason={reason}")
+        return False, reason
+
+    return True, None
 
 
 def build_reflect_repair_prompt(
@@ -230,9 +289,14 @@ def build_reflect_repair_prompt(
     stages_data: Mapping[str, Any] | None = None,
 ) -> str:
     """Build a targeted retry prompt for a reflect report that failed accounting."""
-    missing_short = ", ".join(issue_id.rsplit("::", 1)[-1] for issue_id in missing_ids) or "none"
-    duplicate_short = (
-        ", ".join(issue_id.rsplit("::", 1)[-1] for issue_id in duplicate_ids) or "none"
+    valid_ids = set(
+        getattr(triage_input, "review_issues", getattr(triage_input, "open_issues", {})).keys()
+    )
+    missing_tokens = (
+        ", ".join(display_reflect_issue_tokens(missing_ids, valid_ids=valid_ids)) or "none"
+    )
+    duplicate_tokens = (
+        ", ".join(display_reflect_issue_tokens(duplicate_ids, valid_ids=valid_ids)) or "none"
     )
     base_prompt = build_stage_prompt_fn(
         "reflect",
@@ -247,16 +311,16 @@ def build_reflect_repair_prompt(
         [
             base_prompt,
             "## Repair Pass",
-            "Your previous reflect report failed the exact-hash accounting check.",
-            f"Missing hashes: {missing_short}",
-            f"Duplicated hashes: {duplicate_short}",
+            "Your previous reflect report failed the exact-token accounting check.",
+            f"Missing tokens: {missing_tokens}",
+            f"Duplicated tokens: {duplicate_tokens}",
             "Rewrite the FULL reflect report so it passes validation.",
             "Requirements for this repair:",
             "- Start with a `## Coverage Ledger` section.",
-            '- Use one ledger line per issue hash: `- abcd1234 -> cluster "name"` or `- abcd1234 -> skip "reason"`.',
-            "- Mention every required hash exactly once in that ledger.",
-            "- Do not mention hashes anywhere else in the report.",
-            "- Preserve the same strategy unless fixing the missing/duplicate hashes forces a small adjustment.",
+            '- Use one ledger line per issue token: `- <token> -> cluster "name"` or `- <token> -> skip "reason"`.',
+            "- Mention every required token exactly once in that ledger.",
+            "- Do not mention those tokens anywhere else in the report.",
+            "- Preserve the same strategy unless fixing the missing/duplicate tokens forces a small adjustment.",
             "- Output only the corrected reflect report.",
             "## Previous Reflect Report",
             original_report,
@@ -282,12 +346,14 @@ def repair_reflect_report_if_needed(
     """Retry reflect once with a targeted repair prompt when accounting is invalid."""
     _cited, missing_ids, duplicate_ids = dependencies.analyze_reflect_issue_accounting(
         report=report,
-        valid_ids=set(getattr(triage_input, "open_issues", {}).keys()),
+        valid_ids=set(
+            getattr(triage_input, "review_issues", getattr(triage_input, "open_issues", {})).keys()
+        ),
     )
     if not missing_ids and not duplicate_ids:
         return report, None
 
-    print(colorize("  Reflect: repairing missing/duplicate hash accounting...", "yellow"))
+    print(colorize("  Reflect: repairing missing/duplicate token accounting...", "yellow"))
     append_run_log(
         "stage-reflect-repair-start "
         f"missing={len(missing_ids)} duplicates={len(duplicate_ids)}"
@@ -325,7 +391,9 @@ def repair_reflect_report_if_needed(
 
     _cited, missing_after, duplicates_after = dependencies.analyze_reflect_issue_accounting(
         report=repaired_report,
-        valid_ids=set(getattr(triage_input, "open_issues", {}).keys()),
+        valid_ids=set(
+            getattr(triage_input, "review_issues", getattr(triage_input, "open_issues", {})).keys()
+        ),
     )
     if missing_after or duplicates_after:
         return None, "reflect_repair_invalid"
@@ -340,23 +408,27 @@ def _execute_parallel_stage(
     context: StageRunContext,
     stage: str,
     handler: StageHandler | None,
-) -> tuple[str, dict, bool]:
+) -> StageExecutionResult:
     """Execute optional parallel stage path."""
     if handler is None or handler.run_parallel is None:
-        return "ready", {}, False
+        return StageExecutionResult(status="ready", payload={})
 
     parallel_result = handler.run_parallel(context)
     if parallel_result.status == "dry_run":
-        return "dry_run", {"status": "dry_run"}, True
+        return StageExecutionResult(
+            status="dry_run",
+            payload={"status": "dry_run"},
+            used_parallel=True,
+        )
 
     if parallel_result.ok and parallel_result.merged_output:
         if handler.record_report is not None:
             handler.record_report(parallel_result.merged_output, context.args, context.services)
-            return "ready", {}, True
-        return "ready", {}, False
+            return StageExecutionResult(status="ready", payload={}, used_parallel=True)
+        return StageExecutionResult(status="ready", payload={})
 
     if parallel_result.ok:
-        return "ready", {}, False
+        return StageExecutionResult(status="ready", payload={})
 
     elapsed = int(time.monotonic() - context.stage_start)
     error_reason = parallel_result.reason or "parallel_execution_failed"
@@ -364,11 +436,47 @@ def _execute_parallel_stage(
     context.append_run_log(
         f"stage-failed stage={stage} elapsed={elapsed}s reason={error_reason}"
     )
-    return "failed", {
+    return StageExecutionResult(
+        status="failed",
+        payload={
+            "status": "failed",
+            "elapsed_seconds": elapsed,
+            "error": error_reason,
+        },
+        used_parallel=True,
+        elapsed_seconds=elapsed,
+    )
+
+
+def _failure_result(
+    *,
+    stage: str,
+    elapsed: int | None,
+    error: str,
+    append_run_log: Callable[[str], None] | None = None,
+    log_event: str = "stage-failed",
+    log_reason: str | None = None,
+    printed_message: str | None = None,
+) -> StageExecutionResult:
+    if printed_message is not None:
+        print(colorize(printed_message, "red"))
+    if append_run_log is not None:
+        log_parts = [f"{log_event} stage={stage}"]
+        if elapsed is not None:
+            log_parts.append(f"elapsed={elapsed}s")
+        log_parts.append(f"reason={log_reason or error}")
+        append_run_log(" ".join(log_parts))
+    payload: dict[str, Any] = {
         "status": "failed",
-        "elapsed_seconds": elapsed,
-        "error": error_reason,
-    }, True
+        "error": error,
+    }
+    if elapsed is not None:
+        payload["elapsed_seconds"] = elapsed
+    return StageExecutionResult(
+        status="failed",
+        payload=payload,
+        elapsed_seconds=elapsed,
+    )
 
 
 def _build_subprocess_prompt(
@@ -380,14 +488,25 @@ def _build_subprocess_prompt(
 ) -> tuple[str, Mapping[str, Any]]:
     """Build and persist one stage prompt for subprocess execution."""
     stages_data = context.plan.get("epic_triage_meta", {}).get("triage_stages", {})
+    build_kwargs = {
+        "repo_root": context.repo_root,
+        "mode": prompt_mode,
+        "cli_command": context.cli_command,
+        "stages_data": stages_data,
+    }
+    try:
+        signature = inspect.signature(dependencies.build_stage_prompt)
+    except (TypeError, ValueError):
+        signature = None
+    if signature is None or "plan" in signature.parameters:
+        build_kwargs["plan"] = context.plan
+    if signature is None or "state" in signature.parameters:
+        build_kwargs["state"] = context.state
     prompt = dependencies.build_stage_prompt(
         stage,
         context.triage_input,
         dict(context.prior_reports),
-        repo_root=context.repo_root,
-        mode=prompt_mode,
-        cli_command=context.cli_command,
-        stages_data=stages_data,
+        **build_kwargs,
     )
     prompt_file = context.prompts_dir / f"{stage}.md"
     safe_write_text(prompt_file, prompt)
@@ -400,13 +519,16 @@ def _run_subprocess_stage(
     stage: str,
     prompt: str,
     dependencies: StageExecutionDependencies,
-) -> tuple[str, dict, Path | None, int | None]:
+) -> StageExecutionResult:
     """Run codex subprocess for one stage (or emit dry-run status)."""
     prompt_file = context.prompts_dir / f"{stage}.md"
     if context.dry_run:
         print(colorize(f"  Stage {stage}: prompt written to {prompt_file}", "cyan"))
         print(colorize("  [dry-run] Would execute codex subprocess.", "dim"))
-        return "dry_run", {"status": "dry_run"}, None, None
+        return StageExecutionResult(
+            status="dry_run",
+            payload={"status": "dry_run"},
+        )
 
     print(colorize(f"\n  Stage {stage}: launching codex subprocess...", "bold"))
     context.append_run_log(f"stage-subprocess-start stage={stage}")
@@ -428,7 +550,12 @@ def _run_subprocess_stage(
     )
 
     if stage_result.ok:
-        return "ready", {}, output_file, elapsed
+        return StageExecutionResult(
+            status="ready",
+            payload={},
+            output_file=output_file,
+            elapsed_seconds=elapsed,
+        )
 
     print(
         colorize(
@@ -443,11 +570,25 @@ def _run_subprocess_stage(
         "stage-failed "
         f"stage={stage} elapsed={elapsed}s code={stage_result.exit_code}"
     )
-    return "failed", {
-        "status": "failed",
-        "exit_code": stage_result.exit_code,
-        "elapsed_seconds": elapsed,
-    }, None, elapsed
+    return StageExecutionResult(
+        status="failed",
+        payload={
+            "status": "failed",
+            "exit_code": stage_result.exit_code,
+            "elapsed_seconds": elapsed,
+        },
+        elapsed_seconds=elapsed,
+    )
+
+
+def _resolve_subprocess_artifacts(
+    subprocess_result: StageExecutionResult,
+) -> tuple[Path, int] | None:
+    output_file = subprocess_result.output_file
+    elapsed = subprocess_result.elapsed_seconds
+    if output_file is None or elapsed is None:
+        return None
+    return output_file, elapsed
 
 
 def _record_stage_report_if_needed(
@@ -459,22 +600,20 @@ def _record_stage_report_if_needed(
     output_file: Path,
     elapsed: int,
     stages_data: Mapping[str, Any],
-) -> tuple[str, dict]:
+) -> StageExecutionResult:
     """Record subprocess output for stages that require orchestrator persistence."""
     if handler is None or handler.record_report is None:
-        return "ready", {}
+        return StageExecutionResult(status="ready", payload={})
 
     report = dependencies.read_stage_output(output_file)
     if not report:
-        print(colorize(f"  Stage {stage}: output file was empty after subprocess.", "red"))
-        context.append_run_log(
-            f"stage-failed stage={stage} elapsed={elapsed}s reason=empty_stage_output"
+        return _failure_result(
+            stage=stage,
+            elapsed=elapsed,
+            error="empty_stage_output",
+            append_run_log=context.append_run_log,
+            printed_message=f"  Stage {stage}: output file was empty after subprocess.",
         )
-        return "failed", {
-            "status": "failed",
-            "elapsed_seconds": elapsed,
-            "error": "empty_stage_output",
-        }
 
     if stage == "reflect":
         report, repair_error = repair_reflect_report_if_needed(
@@ -492,118 +631,71 @@ def _record_stage_report_if_needed(
             stages_data=stages_data,
         )
         if repair_error:
-            print(
-                colorize(
-                    f"  Stage {stage}: repair failed ({repair_error}).",
-                    "red",
-                )
+            return _failure_result(
+                stage=stage,
+                elapsed=elapsed,
+                error=repair_error,
+                append_run_log=context.append_run_log,
+                printed_message=f"  Stage {stage}: repair failed ({repair_error}).",
             )
-            context.append_run_log(
-                f"stage-failed stage={stage} elapsed={elapsed}s reason={repair_error}"
-            )
-            return "failed", {
-                "status": "failed",
-                "elapsed_seconds": elapsed,
-                "error": repair_error,
-            }
         if not report:
-            context.append_run_log(
-                f"stage-failed stage={stage} elapsed={elapsed}s reason=reflect_repair_no_report"
+            return _failure_result(
+                stage=stage,
+                elapsed=elapsed,
+                error="reflect_repair_no_report",
+                append_run_log=context.append_run_log,
             )
-            return "failed", {
-                "status": "failed",
-                "elapsed_seconds": elapsed,
-                "error": "reflect_repair_no_report",
-            }
 
     handler.record_report(report, context.args, context.services)
     plan_after_record = context.services.load_plan()
     if not stage_report_recorded(plan_after_record, stage):
-        print(
-            colorize(
-                f"  Stage {stage}: handler completed but did not persist the stage.",
-                "red",
-            )
+        return _failure_result(
+            stage=stage,
+            elapsed=elapsed,
+            error="stage_not_recorded",
+            append_run_log=context.append_run_log,
+            log_event="stage-record-failed",
+            printed_message=f"  Stage {stage}: handler completed but did not persist the stage.",
         )
-        context.append_run_log(
-            f"stage-record-failed stage={stage} elapsed={elapsed}s reason=stage_not_recorded"
-        )
-        return "failed", {
-            "status": "failed",
-            "elapsed_seconds": elapsed,
-            "error": "stage_not_recorded",
-        }
     context.append_run_log(
         f"stage-recorded stage={stage} elapsed={elapsed}s mode=orchestrator"
     )
-    return "ready", {}
+    return StageExecutionResult(status="ready", payload={})
 
 
-def execute_stage(
-    context: StageRunContext,
+def _run_stage_subprocess_path(
     *,
-    handlers: Mapping[str, StageHandler],
+    context: StageRunContext,
+    stage: str,
+    handler: StageHandler | None,
+    prompt_mode: PromptMode,
     dependencies: StageExecutionDependencies,
-) -> tuple[str, dict]:
-    """Execute one stage and return (status, stage_result)."""
-    stage = context.stage
-    handler = handlers.get(stage)
-    prompt_mode = handler.prompt_mode if handler is not None else "output_only"
-
-    preflight_ok, preflight_reason = preflight_stage(
-        stage=stage,
-        plan=context.plan,
-        triage_input=context.triage_input,
-        dry_run=context.dry_run,
-        append_run_log=context.append_run_log,
-        validate_reflect_issue_accounting=dependencies.validate_reflect_issue_accounting,
-    )
-    if not preflight_ok:
-        elapsed = int(time.monotonic() - context.stage_start)
-        print(
-            colorize(
-                f"  Stage {stage}: blocked before launch ({preflight_reason}).",
-                "red",
-            )
-        )
-        return "failed", {
-            "status": "failed",
-            "elapsed_seconds": elapsed,
-            "error": preflight_reason,
-        }
-
-    parallel_status, parallel_result, used_parallel = _execute_parallel_stage(
-        context=context,
-        stage=stage,
-        handler=handler,
-    )
-    if parallel_status != "ready":
-        return parallel_status, parallel_result
-    if used_parallel:
-        return "ready", {}
-
+) -> StageExecutionResult:
     prompt, stages_data = _build_subprocess_prompt(
         context=context,
         stage=stage,
         prompt_mode=prompt_mode,
         dependencies=dependencies,
     )
-    subprocess_status, subprocess_result, output_file, elapsed = _run_subprocess_stage(
+    subprocess_result = _run_subprocess_stage(
         context=context,
         stage=stage,
         prompt=prompt,
         dependencies=dependencies,
     )
-    if subprocess_status != "ready":
-        return subprocess_status, subprocess_result
+    if subprocess_result.status != "ready":
+        return subprocess_result
 
-    if output_file is None or elapsed is None:
-        return "failed", {
-            "status": "failed",
-            "error": "subprocess_output_missing",
-        }
+    subprocess_artifacts = _resolve_subprocess_artifacts(subprocess_result)
+    if subprocess_artifacts is None:
+        return _failure_result(
+            stage=stage,
+            elapsed=None,
+            error="subprocess_output_missing",
+        )
+    output_file, elapsed = subprocess_artifacts
 
-    record_status, record_result = _record_stage_report_if_needed(
+    return _record_stage_report_if_needed(
         context=context,
         stage=stage,
         handler=handler,
@@ -612,14 +704,58 @@ def execute_stage(
         elapsed=elapsed,
         stages_data=stages_data,
     )
-    if record_status != "ready":
-        return record_status, record_result
 
-    return "ready", {}
+
+def execute_stage(
+    context: StageRunContext,
+    *,
+    handlers: Mapping[str, StageHandler],
+    dependencies: StageExecutionDependencies,
+) -> StageExecutionResult:
+    """Execute one stage and return an explicit stage outcome."""
+    stage = context.stage
+    handler = handlers.get(stage)
+    prompt_mode = handler.prompt_mode if handler is not None else "output_only"
+
+    preflight_ok, preflight_reason = preflight_stage(
+        stage=stage,
+        prompt_mode=prompt_mode,
+        plan=context.plan,
+        triage_input=context.triage_input,
+        dry_run=context.dry_run,
+        append_run_log=context.append_run_log,
+        validate_reflect_issue_accounting=dependencies.validate_reflect_issue_accounting,
+    )
+    if not preflight_ok:
+        elapsed = int(time.monotonic() - context.stage_start)
+        return _failure_result(
+            stage=stage,
+            elapsed=elapsed,
+            error=preflight_reason or "stage_preflight_failed",
+            printed_message=f"  Stage {stage}: blocked before launch ({preflight_reason}).",
+        )
+
+    parallel_result = _execute_parallel_stage(
+        context=context,
+        stage=stage,
+        handler=handler,
+    )
+    if parallel_result.status != "ready":
+        return parallel_result
+    if parallel_result.used_parallel:
+        return StageExecutionResult(status="ready", payload={})
+    return _run_stage_subprocess_path(
+        context=context,
+        stage=stage,
+        handler=handler,
+        prompt_mode=prompt_mode,
+        dependencies=dependencies,
+    )
 
 
 __all__ = [
     "DEFAULT_STAGE_HANDLERS",
+    "StageExecutionResult",
     "StageExecutionDependencies",
     "StageHandler",
     "build_reflect_repair_prompt",

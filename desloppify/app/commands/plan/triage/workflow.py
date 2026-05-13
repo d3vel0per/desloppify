@@ -4,19 +4,24 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable
+from pathlib import Path
 
+from desloppify.base.exception_sets import CommandError
 from desloppify.base.output.terminal import colorize
-from desloppify.engine.plan_triage import TRIAGE_CMD_OBSERVE
+from desloppify.engine.plan_triage import TRIAGE_CMD_STRATEGIZE
 
-from . import helpers as _helpers_mod
-from . import lifecycle as _lifecycle_mod
-from .confirmations import router as _confirmations_router_mod
-from .display import dashboard as _display_mod
+from .confirmations.router import cmd_confirm_stage
+from .display.dashboard import cmd_triage_dashboard
+from .lifecycle import ensure_triage_started
+from .review_coverage import ensure_active_triage_issue_ids
 from .runner.orchestrator_claude import run_claude_orchestrator
 from .runner.orchestrator_codex_pipeline import run_codex_pipeline
+from .runner.rovodev_pipeline import run_rovodev_pipeline
 from .runner.orchestrator_common import parse_only_stages
 from .runner.stage_prompts import cmd_stage_prompt
+from .runner.stage_prompts_validation import render_validation_requirements
 from .services import TriageServices
+from .stage_queue import has_triage_in_queue, inject_triage_stages
 from .stages.completion import cmd_confirm_existing, cmd_triage_complete
 from .stages.commands import run_stage_command
 
@@ -30,7 +35,7 @@ def _cmd_triage_start(
     """Manually inject triage stage IDs into the queue and clear prior stages."""
     plan = services.load_plan()
 
-    if _helpers_mod.has_triage_in_queue(plan):
+    if has_triage_in_queue(plan):
         print(colorize("  Planning mode stages are already in the queue.", "yellow"))
         meta = plan.get("epic_triage_meta", {})
         stages = meta.get("triage_stages", {})
@@ -42,8 +47,8 @@ def _cmd_triage_start(
                 )
             )
             meta["triage_stages"] = {}
-            _helpers_mod.ensure_active_triage_issue_ids(plan, state)
-            _helpers_mod.inject_triage_stages(plan)
+            ensure_active_triage_issue_ids(plan, state)
+            inject_triage_stages(plan)
             services.save_plan(plan)
             services.append_log_entry(
                 plan,
@@ -52,17 +57,17 @@ def _cmd_triage_start(
                 detail={"action": "restart", "cleared_stages": list(stages.keys())},
             )
             services.save_plan(plan)
-            print(colorize("  Stages cleared. Begin with observe:", "green"))
+            print(colorize("  Stages cleared. Begin with strategize:", "green"))
         else:
-            _helpers_mod.ensure_active_triage_issue_ids(plan, state)
-            _helpers_mod.inject_triage_stages(plan)
+            ensure_active_triage_issue_ids(plan, state)
+            inject_triage_stages(plan)
             services.save_plan(plan)
-            print(colorize("  Begin with observe:", "green"))
-        print(colorize(f"    {TRIAGE_CMD_OBSERVE}", "dim"))
+            print(colorize("  Begin with strategize:", "green"))
+        print(colorize(f"    {TRIAGE_CMD_STRATEGIZE}", "dim"))
         return
 
     attestation: str | None = getattr(args, "attestation", None)
-    start_outcome = _lifecycle_mod.ensure_triage_started(
+    start_outcome = ensure_triage_started(
         plan,
         services=services,
         state=state,
@@ -70,16 +75,17 @@ def _cmd_triage_start(
         log_action="triage_start",
         log_actor="user",
         log_detail={"action": "start"},
-        start_message="  Planning mode started (6 stages queued).",
+        start_message="  Planning mode started (7 stages queued).",
         start_message_style="green",
     )
     if start_outcome.status == "blocked":
         return
 
     si = services.collect_triage_input(plan, state)
-    print(f"  Open review issues: {len(si.open_issues)}")
-    print(colorize("  Begin with observe:", "dim"))
-    print(colorize(f"    {TRIAGE_CMD_OBSERVE}", "dim"))
+    review_issues = getattr(si, "review_issues", getattr(si, "open_issues", {}))
+    print(f"  Open review issues: {len(review_issues)}")
+    print(colorize("  Begin with strategize:", "dim"))
+    print(colorize(f"    {TRIAGE_CMD_STRATEGIZE}", "dim"))
 
 
 def _run_staged_runner(
@@ -91,8 +97,7 @@ def _run_staged_runner(
     try:
         stages_to_run = parse_only_stages(getattr(args, "only_stages", None))
     except ValueError as exc:
-        print(colorize(f"  {exc}", "red"))
-        return
+        raise CommandError(str(exc), exit_code=1) from exc
     if runner == "claude":
         run_claude_orchestrator(args, services=services)
         return
@@ -103,7 +108,17 @@ def _run_staged_runner(
             services=services,
         )
         return
-    print(colorize(f"  Unknown runner: {runner}. Use 'codex' or 'claude'.", "red"))
+    if runner == "rovodev":
+        run_rovodev_pipeline(
+            args,
+            stages_to_run=stages_to_run,
+            services=services,
+        )
+        return
+    raise CommandError(
+        f"Unknown runner: {runner}. Use 'codex', 'claude', or 'rovodev'.",
+        exit_code=1,
+    )
 
 
 def _run_dry_run(
@@ -114,16 +129,33 @@ def _run_dry_run(
     plan = services.load_plan()
     si = services.collect_triage_input(plan, state)
     prompt = services.build_triage_prompt(si)
-    existing_clusters = getattr(si, "existing_clusters", getattr(si, "existing_epics", {}))
+    existing_clusters = si.existing_clusters
     print(colorize("  Cluster triage - dry run", "bold"))
     print(colorize("  " + "─" * 60, "dim"))
-    print(f"  Open review issues: {len(si.open_issues)}")
+    review_issues = getattr(si, "review_issues", getattr(si, "open_issues", {}))
+    print(f"  Open review issues: {len(review_issues)}")
     print(f"  Existing clusters: {len(existing_clusters)}")
     print(f"  New since last: {len(si.new_since_last)}")
     print(f"  Resolved since last: {len(si.resolved_since_last)}")
     print(colorize("\n  Prompt that would be sent to LLM:", "dim"))
     print()
     print(prompt)
+
+
+def _read_report_file(report_file: str) -> str:
+    """Read report text from a file path or raise ``CommandError``."""
+    path = Path(report_file)
+    if not path.is_file():
+        raise CommandError(f"--report-file not found: {report_file}", exit_code=1)
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise CommandError(f"Cannot read --report-file: {exc}", exit_code=1) from exc
+
+
+def _show_stage_requirements(args: argparse.Namespace) -> None:
+    """Print stage validation requirements without requiring live plan state."""
+    print(render_validation_requirements(getattr(args, "stage", None)))
 
 
 def run_triage_workflow(
@@ -133,6 +165,16 @@ def run_triage_workflow(
     require_issue_inventory_fn: Callable[[dict], bool],
 ) -> None:
     """Route `plan triage` args through one orchestration seam."""
+    if getattr(args, "show_requirements", False):
+        _show_stage_requirements(args)
+        return
+
+    # Resolve --report-file to --report (--report takes precedence)
+    if not getattr(args, "report", None):
+        report_file = getattr(args, "report_file", None)
+        if report_file:
+            args.report = _read_report_file(report_file)
+
     runtime = services.command_runtime(args)
     state = runtime.state
     if not require_issue_inventory_fn(state):
@@ -148,7 +190,7 @@ def run_triage_workflow(
         _cmd_triage_start(args, state=state, services=services)
         return
     if getattr(args, "confirm", None):
-        _confirmations_router_mod.cmd_confirm_stage(args, services=services)
+        cmd_confirm_stage(args, services=services)
         return
     if getattr(args, "complete", False):
         cmd_triage_complete(args, services=services)
@@ -165,7 +207,7 @@ def run_triage_workflow(
         _run_dry_run(services=services, state=state)
         return
 
-    _display_mod.cmd_triage_dashboard(args, services=services)
+    cmd_triage_dashboard(args, services=services)
 
 
 __all__ = ["run_triage_workflow"]

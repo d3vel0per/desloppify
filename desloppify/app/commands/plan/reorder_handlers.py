@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import argparse
 
-from desloppify.app.commands.helpers.runtime import command_runtime
+from desloppify.app.commands.helpers.command_runtime import command_runtime
 from desloppify.app.commands.helpers.state import require_issue_inventory
+from desloppify.app.commands.plan.shared.cluster_membership import cluster_issue_ids
 from desloppify.app.commands.plan.shared.patterns import resolve_ids_from_patterns
 from desloppify.base.output.terminal import colorize
 from desloppify.engine.plan_state import (
@@ -16,6 +17,22 @@ from desloppify.engine.plan_ops import (
     append_log_entry,
     move_items,
 )
+from desloppify.engine._plan.promoted_ids import add_promoted_ids
+
+_ACTIONABLE_PROMOTE_STATUSES = {"open", "deferred", "triaged_out"}
+
+
+def _actionable_issue_ids(state: dict, issue_ids: list[str]) -> list[str]:
+    """Keep IDs whose current state status can appear in execution work."""
+    issues = state.get("work_items") or state.get("issues", {})
+    actionable: list[str] = []
+    for issue_id in issue_ids:
+        issue = issues.get(issue_id)
+        if issue is None:
+            continue
+        if issue.get("status", "open") in _ACTIONABLE_PROMOTE_STATUSES:
+            actionable.append(issue_id)
+    return actionable
 
 
 def resolve_target(plan: dict, target: str | None, position: str) -> str | None:
@@ -25,7 +42,7 @@ def resolve_target(plan: dict, target: str | None, position: str) -> str | None:
     clusters = plan.get("clusters", {})
     if target not in clusters:
         return target
-    member_ids = clusters[target].get("issue_ids", [])
+    member_ids = cluster_issue_ids(clusters[target])
     if not member_ids:
         return target
     order = plan.get("queue_order", [])
@@ -80,4 +97,40 @@ def cmd_plan_reorder(args: argparse.Namespace) -> None:
     print(colorize(f"  Moved {count} item(s) to {position}.", "green"))
 
 
-__all__ = ["cmd_plan_reorder", "resolve_target"]
+def cmd_plan_promote(args: argparse.Namespace) -> None:
+    """Promote backlog issues or cluster members into the active queue."""
+    state = command_runtime(args).state
+    if not require_issue_inventory(state):
+        return
+
+    patterns: list[str] = getattr(args, "patterns", [])
+    position: str = getattr(args, "position", "bottom")
+    target: str | None = getattr(args, "target", None)
+
+    if position in ("before", "after") and target is None:
+        print(colorize(f"  '{position}' requires --target (-t). Example: plan promote <pat> {position} -t <id>", "red"))
+        return
+
+    plan = load_plan()
+    target = resolve_target(plan, target, position)
+
+    issue_ids = resolve_ids_from_patterns(state, patterns, plan=plan)
+    issue_ids = _actionable_issue_ids(state, issue_ids)
+    if not issue_ids:
+        print(colorize("  No matching actionable issues found.", "yellow"))
+        return
+
+    count = move_items(plan, issue_ids, position, target=target)
+    add_promoted_ids(plan, issue_ids)
+    append_log_entry(
+        plan,
+        "promote",
+        issue_ids=issue_ids,
+        actor="user",
+        detail={"position": position, "target": target},
+    )
+    save_plan(plan)
+    print(colorize(f"  Promoted {count} item(s) into the active queue.", "green"))
+
+
+__all__ = ["cmd_plan_promote", "cmd_plan_reorder", "resolve_target"]

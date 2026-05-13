@@ -9,12 +9,12 @@ from types import SimpleNamespace
 import pytest
 
 import desloppify.app.commands.plan.cluster.dispatch as cluster_dispatch_mod
-import desloppify.app.commands.plan.cluster_ops_display as cluster_display_mod
-import desloppify.app.commands.plan.cluster_ops_manage as cluster_manage_mod
-import desloppify.app.commands.plan.cluster_ops_reorder as cluster_reorder_mod
-import desloppify.app.commands.plan.cluster_steps as cluster_steps_mod
-import desloppify.app.commands.plan.cluster_update as cluster_update_mod
-import desloppify.app.commands.plan.cluster_update_flow as cluster_update_flow_mod
+import desloppify.app.commands.plan.cluster.ops_display as cluster_display_mod
+import desloppify.app.commands.plan.cluster.ops_manage as cluster_manage_mod
+import desloppify.app.commands.plan.cluster.ops_reorder as cluster_reorder_mod
+import desloppify.app.commands.plan.cluster.steps as cluster_steps_mod
+import desloppify.app.commands.plan.cluster.update as cluster_update_mod
+import desloppify.app.commands.plan.cluster.update_flow as cluster_update_flow_mod
 from desloppify.base.exception_sets import CommandError
 
 
@@ -33,7 +33,56 @@ def test_cluster_steps_print_step_variants(capsys) -> None:
     assert "1. [ ] Structured" in out
     assert "line one" in out
     assert "Refs: x, y" in out
-    assert "(completed)" in out
+    assert "2. [x] Done step" in out
+
+
+def test_build_request_rejects_update_title_without_update_step() -> None:
+    args = argparse.Namespace(
+        cluster_name="alpha",
+        description=None,
+        steps=None,
+        steps_file=None,
+        add_step=None,
+        update_title="rename step",
+        detail=None,
+        update_step=None,
+        remove_step=None,
+        done_step=None,
+        undone_step=None,
+        priority=None,
+        effort=None,
+        depends_on=None,
+        issue_refs=None,
+    )
+
+    with pytest.raises(CommandError, match="--update-title requires --update-step"):
+        cluster_update_flow_mod.build_request(args)
+
+
+def test_build_request_rejects_orphan_step_metadata_flags() -> None:
+    args = argparse.Namespace(
+        cluster_name="alpha",
+        description=None,
+        steps=None,
+        steps_file=None,
+        add_step=None,
+        update_title=None,
+        detail="extra detail",
+        update_step=None,
+        remove_step=None,
+        done_step=None,
+        undone_step=None,
+        priority=None,
+        effort="small",
+        depends_on=None,
+        issue_refs=["review::a::b"],
+    )
+
+    with pytest.raises(
+        CommandError,
+        match="--detail, --effort, and --issue-refs require --add-step or --update-step",
+    ):
+        cluster_update_flow_mod.build_request(args)
 
 
 def test_cluster_display_helpers_and_renderers(monkeypatch, capsys) -> None:
@@ -42,11 +91,11 @@ def test_cluster_display_helpers_and_renderers(monkeypatch, capsys) -> None:
         "queue_order": ["i1", "i2"],
         "clusters": {
             "alpha": {
-                "issue_ids": ["i1"],
                 "description": "Primary",
                 "action": "desloppify plan resolve alpha",
                 "priority": 1,
-                "action_steps": [{"title": "Do work"}],
+                "issue_ids": ["i1"],
+                "action_steps": [{"title": "Do work", "issue_refs": ["i1"]}],
             },
             "beta": {"issue_ids": ["i2"], "description": "Secondary", "priority": 2, "auto": True},
         },
@@ -72,14 +121,13 @@ def test_cluster_display_helpers_and_renderers(monkeypatch, capsys) -> None:
     cluster_display_mod._cmd_cluster_show(argparse.Namespace(cluster_name="alpha"))
     out_show = capsys.readouterr().out
     assert "Cluster: alpha" in out_show
-    assert "Members (1)" in out_show
-    assert "File: src/a.py at lines: 3, 7" in out_show
+    assert "Members (1): i1" in out_show
 
     cluster_display_mod._cmd_cluster_list(
         argparse.Namespace(verbose=True, missing_steps=False)
     )
     out_list = capsys.readouterr().out
-    assert "Clusters (2 total" in out_list
+    assert "2 clusters" in out_list
     assert "alpha" in out_list
     assert "beta" in out_list
 

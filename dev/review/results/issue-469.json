@@ -1,0 +1,37 @@
+{
+  "number": 469,
+  "type": "issue",
+  "title": "Triage confirmation requires undocumented keyword patterns -- high friction",
+  "author": "Vuk97",
+  "stage1": {
+    "verdict": "ACCEPT_WITH_CONDITIONS",
+    "summary": "The triage validation system is extensive -- observe, reflect, organize, enrich, sense-check, and complete stages each have multiple validation checks spread across validation/core.py, validation/enrich_checks.py, validation/organize_policy.py, validation/reflect_accounting.py, validation/completion_policy.py, and validation/completion_stages.py. The reporter's complaint is about discoverability: requirements are enforced after submission rather than documented upfront. This is a real UX friction point for a tool that targets agents (Claude Code, Codex) as primary users. However, the triage system is intentionally strict -- it enforces thoroughness. The 30-minute overhead for 6 stages with iterative validation is high for a tool whose value proposition is reducing refactoring overhead.",
+    "conditions": [
+      "Do NOT relax validation rules -- they exist for quality reasons",
+      "Focus on discoverability: add a --show-requirements flag (or similar) that prints all validation criteria for a given stage BEFORE the user submits their report",
+      "Consider a --dry-run mode for triage stages that validates without confirming",
+      "Agent runner integration (the codex orchestrator at runner/orchestrator_codex_sense.py) already handles iterative validation -- the friction is primarily in manual/interactive use"
+    ],
+    "reject_reason": "",
+    "confidence": "high",
+    "scope_estimate": "medium",
+    "potential_duplicates": [],
+    "real_problem": true,
+    "suggested_fix": "Add a 'desloppify plan triage --stage <name> --show-requirements' mode that prints all validation criteria for the stage (min char counts, required sections, issue ID citation requirements, etc.) without requiring a report. This is a rendering-only change per stage -- collect all the validation messages from the check functions and present them upfront. Each stage's rendering.py already has _print_*_report_requirement functions that partially do this."
+  },
+  "stage3": {
+    "decision": "IMPLEMENT",
+    "reasoning": "Implemented the accepted discoverability fix without relaxing any validation. `desloppify plan triage --stage <stage> --show-requirements` now prints that stage's validation requirements before a report is submitted, and `--show-requirements` without `--stage` prints every stage. The path intentionally runs before loading live state so users can inspect requirements even when a plan is not currently ready.",
+    "commit": "3a66f1be",
+    "changes_applied": [
+      "Added the `--show-requirements` triage CLI flag.",
+      "Added a reusable validation requirement renderer backed by the existing stage prompt requirement text.",
+      "Routed the flag before command runtime/state loading.",
+      "Added parser and workflow tests for the new mode."
+    ],
+    "tests": [
+      "PYENV_VERSION=3.11.11 python -m pytest desloppify/tests/commands/plan/test_strategist.py desloppify/tests/commands/plan/test_triage_stage_prompts_flow_direct.py -q",
+      "PYENV_VERSION=3.11.11 python -m pytest desloppify/tests/commands/scan/test_plan_reconcile_postflight_and_reconcile.py desloppify/tests/commands/scan/test_plan_reconcile.py desloppify/tests/engine/test_sync_split_modules_direct.py desloppify/tests/commands/plan/test_strategist.py desloppify/tests/commands/plan/test_triage_stage_prompts_flow_direct.py -q"
+    ]
+  }
+}

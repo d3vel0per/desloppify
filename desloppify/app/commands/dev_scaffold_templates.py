@@ -29,7 +29,7 @@ def _init_template(
         "    shared_subjective_duplicates_tail,\n"
         ")\n"
         "from desloppify.languages._framework.base.types import DetectorPhase, LangConfig\n"
-        "from desloppify.languages._framework.registration import register_full_plugin\n"
+        "from desloppify.languages._framework.registry.registration import register_full_plugin\n"
         "from . import test_coverage as test_coverage_hooks\n"
         "from .commands import get_detect_commands\n"
         "from .extractors import extract_functions\n"
@@ -153,11 +153,11 @@ def _move_template() -> str:
     return (
         '"""Move helpers for language plugin scaffolding."""\n\n'
         "from __future__ import annotations\n\n"
-        "from .._framework.commands_base import (\n"
+        "from .._framework.commands.base import (\n"
         "    scaffold_find_replacements,\n"
         "    scaffold_verify_hint,\n"
         ")\n"
-        "from .._framework.commands_base import (\n"
+        "from .._framework.commands.base import (\n"
         "    scaffold_find_self_replacements,\n"
         ")\n"
         "\n"

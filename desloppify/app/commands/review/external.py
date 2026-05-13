@@ -12,26 +12,29 @@ from pathlib import Path
 from typing import Any
 
 from desloppify.app.commands.helpers.query import write_query
+from desloppify.app.commands.runner.codex_batch import (
+    FollowupScanDeps,
+    run_followup_scan,
+)
 from desloppify.base.discovery.file_paths import safe_write_text
 from desloppify.base.exception_sets import CommandError
 from desloppify.base.output.terminal import colorize
 
 from .batch.orchestrator import FOLLOWUP_SCAN_TIMEOUT_SECONDS
+from .importing.cmd import do_import, do_validate_import
+from .importing.flags import ReviewImportConfig
 from .packet.build import (
-    build_review_packet_payload,
     build_external_submit_next_command,
+    build_review_packet_payload,
     resolve_review_packet_context,
     write_review_packet_snapshot,
 )
-from .importing.cmd import do_import, do_validate_import
-from .importing.flags import ReviewImportConfig
-from .runner_packets import run_stamp, sha256_file
-from .runner_process import FollowupScanDeps, run_followup_scan
-from .runtime.setup import setup_lang_concrete
 from .prompt_sections import (
     build_batch_context,
     explode_to_single_dimension,
     join_non_empty_sections,
+    render_dimension_context_block,
+    render_dimension_deferral_context,
     render_dimension_prompts_block,
     render_historical_focus,
     render_judgment_findings_section,
@@ -39,9 +42,10 @@ from .prompt_sections import (
     render_scan_evidence_note,
     render_scope_enums,
     render_scoring_frame,
-    render_seed_files_block,
     render_task_requirements,
 )
+from .runner_packets import run_stamp, sha256_file
+from .runtime.setup import setup_lang_concrete
 from .runtime_paths import (
     blind_packet_path as _blind_packet_path,
 )
@@ -177,6 +181,8 @@ def _build_template_payload(packet: dict[str, Any], *, session_id: str, token: s
         },
         "assessments": {dim: 0 for dim in dimensions},
         "dimension_notes": {},
+        "dimension_judgment": {},
+        "context_updates": {},
         "issues": [],
     }
 
@@ -221,6 +227,7 @@ def _build_claude_launch_prompt(
         ctx = build_batch_context(batch, i)
         all_dims.update(ctx.dimension_set)
         combined_cap += ctx.issues_cap
+        dimension_contexts = batch.get("dimension_contexts")
 
         section = (
             f"--- Batch {i + 1}: {ctx.name} ---\n"
@@ -230,8 +237,12 @@ def _build_claude_launch_prompt(
             ctx.dimensions,
             ctx.dimension_prompts or dim_prompts,
         )
-        section += render_seed_files_block(ctx)
+        section += render_dimension_context_block(
+            ctx.dimensions,
+            dimension_contexts if isinstance(dimension_contexts, dict) else {},
+        )
         section += render_historical_focus(batch)
+        section += render_dimension_deferral_context(batch)
         section += render_mechanical_concern_signals(batch)
         section += render_judgment_findings_section(batch)
         batch_sections.append(section)
@@ -252,6 +263,12 @@ def _build_claude_launch_prompt(
         '      "confidence": "high|medium|low"\n'
         "    }\n"
         "  },\n"
+        '  "dimension_judgment": {\n'
+        '    "<dimension>": {\n'
+        '      "dimension_character": "2-3 sentences characterizing the overall nature of this dimension, synthesizing both positive characteristics and defects",\n'
+        '      "score_rationale": "2-3 sentences explaining the score, referencing global anchors"\n'
+        "    }\n"
+        "  },\n"
         '  "issues": [{\n'
         '    "dimension": "<dimension>",\n'
         '    "identifier": "short_id",\n'
@@ -266,7 +283,15 @@ def _build_claude_launch_prompt(
         '    "concern_verdict": "confirmed|dismissed  // for concern signals only",\n'
         '    "concern_fingerprint": "abc123  // required when dismissed; copy from signal fingerprint",\n'
         '    "reasoning": "why dismissed  // optional, for dismissed only"\n'
-        "  }]\n"
+        "  }],\n"
+        '  "context_updates": {\n'
+        '    "<dimension>": {\n'
+        '      "add": [{"header": "short label", "description": "why this is the way it is", "settled": true|false, "positive": true|false}],\n'
+        '      "remove": ["header of insight to remove"],\n'
+        '      "settle": ["header of insight to mark as settled"],\n'
+        '      "unsettle": ["header of insight to unsettle"]\n'
+        "    }  // omit or leave empty when no context changes\n"
+        "  }\n"
         "}\n\n"
     )
 
@@ -277,6 +302,7 @@ def _build_claude_launch_prompt(
         "3. Do not include provenance metadata (CLI injects canonical provenance).\n"
     )
 
+    from desloppify.engine._plan.policy.execution_constraints import render_constraints
     from desloppify.engine.plan_state import load_policy_result, render_policy_block
 
     policy_result = load_policy_result()
@@ -288,11 +314,15 @@ def _build_claude_launch_prompt(
                 "yellow",
             )
         )
+    constraints_text = render_constraints(
+        header="## Execution Constraints\n\nNever suggest changes that:",
+    )
 
     return join_non_empty_sections(
         header,
         *batch_sections,
         policy_text,
+        constraints_text,
         render_scoring_frame(),
         render_scan_evidence_note(),
         render_task_requirements(issues_cap=combined_cap, dim_set=all_dims),

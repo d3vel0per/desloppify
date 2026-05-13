@@ -12,6 +12,7 @@ TRIAGE_ID = "triage::pending"  # deprecated, kept for migration
 
 TRIAGE_PREFIX = "triage::"
 TRIAGE_STAGE_IDS = (
+    "triage::strategize",
     "triage::observe",
     "triage::reflect",
     "triage::organize",
@@ -19,6 +20,9 @@ TRIAGE_STAGE_IDS = (
     "triage::sense-check",
     "triage::commit",
 )
+# value-check was folded into sense-check as a subagent in v0.9.9.
+# Old plan.json files may still contain triage_stages["value-check"] data;
+# it is silently ignored because _TRIAGE_STAGE_NAMES no longer includes it.
 TRIAGE_STAGE_SPECS = tuple(
     (stage_id.removeprefix("triage::"), stage_id) for stage_id in TRIAGE_STAGE_IDS
 )
@@ -52,7 +56,30 @@ WORKFLOW_PRIORITY_ORDER = (
     WORKFLOW_SCORE_CHECKPOINT_ID,
     WORKFLOW_CREATE_PLAN_ID,
 )
-SYNTHETIC_PREFIXES = ("triage::", "workflow::", "subjective::")
+PRE_REVIEW_WORKFLOW_IDS = frozenset(
+    {
+        WORKFLOW_DEFERRED_DISPOSITION_ID,
+        WORKFLOW_RUN_SCAN_ID,
+        WORKFLOW_IMPORT_SCORES_ID,
+    }
+)
+STRATEGY_PREFIX = "strategy::"
+SYNTHETIC_PREFIXES = ("triage::", "workflow::", "subjective::", "strategy::")
+
+
+def is_synthetic_id(issue_id: str) -> bool:
+    """Return True when a raw plan ID refers to synthetic queue work."""
+    return any(issue_id.startswith(prefix) for prefix in SYNTHETIC_PREFIXES)
+
+
+def is_workflow_id(issue_id: str) -> bool:
+    """Return True when a raw plan ID is a workflow synthetic."""
+    return issue_id.startswith(WORKFLOW_PREFIX)
+
+
+def is_triage_id(issue_id: str) -> bool:
+    """Return True when a raw plan ID is a triage synthetic."""
+    return issue_id.startswith(TRIAGE_PREFIX)
 
 
 @dataclass
@@ -62,11 +89,17 @@ class QueueSyncResult:
     injected: list[str] = field(default_factory=list)
     pruned: list[str] = field(default_factory=list)
     resurfaced: list[str] = field(default_factory=list)
+    auto_resolved: list[str] = field(default_factory=list)
     deferred: bool = False
 
     @property
     def changes(self) -> int:
-        return len(self.injected) + len(self.pruned) + len(self.resurfaced)
+        return (
+            len(self.injected)
+            + len(self.pruned)
+            + len(self.resurfaced)
+            + len(self.auto_resolved)
+        )
 
 
 def _resolve_triage_stages(meta_or_stages: dict[str, Any] | None) -> dict[str, Any]:
@@ -75,11 +108,32 @@ def _resolve_triage_stages(meta_or_stages: dict[str, Any] | None) -> dict[str, A
         return {}
     if "triage_stages" in meta_or_stages:
         raw = meta_or_stages.get("triage_stages")
-        return raw if isinstance(raw, dict) else {}
+        resolved = raw if isinstance(raw, dict) else {}
+        return _apply_legacy_strategize_tolerance(resolved)
     candidate_names = {str(name) for name in meta_or_stages.keys()}
     if candidate_names and candidate_names.issubset(_TRIAGE_STAGE_NAMES):
-        return meta_or_stages
+        return _apply_legacy_strategize_tolerance(meta_or_stages)
     return {}
+
+
+def _apply_legacy_strategize_tolerance(
+    stages: dict[str, Any],
+) -> dict[str, Any]:
+    """Backfill strategize for legacy triage runs without mutating stored state."""
+    if "strategize" in stages:
+        return stages
+    later_stages = ("observe", "reflect", "organize", "enrich", "sense-check", "commit")
+    if not any(name in stages for name in later_stages):
+        return stages
+    cloned = dict(stages)
+    cloned["strategize"] = {
+        "stage": "strategize",
+        "report": "(legacy: predates strategize stage)",
+        "timestamp": "",
+        "confirmed_at": "legacy",
+        "confirmed_text": "auto-backfilled",
+    }
+    return cloned
 
 
 def confirmed_triage_stage_names(meta_or_stages: dict[str, Any] | None) -> set[str]:
@@ -134,7 +188,12 @@ __all__ = [
     "QueueSyncResult",
     "normalize_queue_workflow_and_triage_prefix",
     "confirmed_triage_stage_names",
+    "is_synthetic_id",
+    "is_triage_id",
+    "is_workflow_id",
+    "PRE_REVIEW_WORKFLOW_IDS",
     "recorded_unconfirmed_triage_stage_names",
+    "STRATEGY_PREFIX",
     "SUBJECTIVE_PREFIX",
     "SYNTHETIC_PREFIXES",
     "TRIAGE_IDS",

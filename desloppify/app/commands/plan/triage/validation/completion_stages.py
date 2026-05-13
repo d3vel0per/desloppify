@@ -3,11 +3,19 @@
 from __future__ import annotations
 
 from desloppify.base.output.terminal import colorize
-from desloppify.engine.plan_triage import TRIAGE_CMD_ORGANIZE
+from desloppify.engine.plan_triage import (
+    TRIAGE_CMD_ORGANIZE,
+    TRIAGE_STAGE_LABELS,
+    compute_triage_progress,
+)
 
 from .enrich_checks import _underspecified_steps
-from ..helpers import manual_clusters_with_issues
+from ..review_coverage import manual_clusters_with_issues
 from ..stages.helpers import unenriched_clusters
+from .stage_policy import (
+    AutoConfirmStageRequest,
+    confirm_stage,
+)
 
 
 _COMPLETE_AUTO_CONFIRM_STAGE_CONFIG = {
@@ -36,6 +44,17 @@ def _manual_cluster_names(plan: dict) -> list[str]:
     return [name for name, cluster in plan.get("clusters", {}).items() if not cluster.get("auto")]
 
 
+def _first_missing_recorded_stage(stages: dict, *, through_stage: str) -> str | None:
+    progress = compute_triage_progress(stages)
+    recorded = {stage.name: stage.recorded for stage in progress.stages}
+    for stage_name, _label in TRIAGE_STAGE_LABELS:
+        if not recorded.get(stage_name, False):
+            return stage_name
+        if stage_name == through_stage:
+            return None
+    return None
+
+
 def _auto_confirm_stage_for_complete(
     *,
     plan: dict,
@@ -44,14 +63,12 @@ def _auto_confirm_stage_for_complete(
     attestation: str | None,
     save_plan_fn=None,
 ) -> bool:
-    from .core import AutoConfirmStageRequest, _auto_confirm_stage  # noqa: PLC0415
-
     stage_record = stages.get(stage)
     if stage_record is None:
         return False
 
     config = _COMPLETE_AUTO_CONFIRM_STAGE_CONFIG[stage]
-    return _auto_confirm_stage(
+    return confirm_stage(
         plan=plan,
         stage_record=stage_record,
         attestation=attestation,
@@ -72,16 +89,16 @@ def _require_enrich_stage_for_complete(
     plan: dict,
     meta: dict,
     stages: dict,
+    underspec: list[tuple[str, int, int]] | None = None,
 ) -> bool:
-    from .core import _missing_stage_prerequisite  # noqa: PLC0415
-
-    missing = _missing_stage_prerequisite(stages, flow="complete:enrich")
+    missing = _first_missing_recorded_stage(stages, through_stage="enrich")
     if missing is None:
         return True
-    if missing.stage_name != "enrich":
+    if missing != "enrich":
         return _require_organize_stage_for_complete(plan=plan, meta=meta, stages=stages)
 
-    underspec = _underspecified_steps(plan)
+    if underspec is None:
+        underspec = _underspecified_steps(plan)
     if underspec:
         print(colorize("  Cannot complete: enrich stage not done.", "red"))
         print(colorize(f"  {len(underspec)} cluster(s) have underspecified steps (missing detail or issue_refs):", "yellow"))
@@ -102,11 +119,13 @@ def _auto_confirm_enrich_for_complete(
     stages: dict,
     attestation: str | None,
     save_plan_fn=None,
+    underspec: list[tuple[str, int, int]] | None = None,
 ) -> bool:
     if "enrich" not in stages:
         return False
 
-    underspec = _underspecified_steps(plan)
+    if underspec is None:
+        underspec = _underspecified_steps(plan)
     if underspec:
         total_bare = sum(n for _, n, _ in underspec)
         print(colorize(f"  Cannot auto-confirm enrich: {total_bare} step(s) still lack detail or issue_refs.", "red"))
@@ -130,12 +149,10 @@ def _require_sense_check_stage_for_complete(
     meta: dict,
     stages: dict,
 ) -> bool:
-    from .core import _missing_stage_prerequisite  # noqa: PLC0415
-
-    missing = _missing_stage_prerequisite(stages, flow="complete:sense-check")
+    missing = _first_missing_recorded_stage(stages, through_stage="sense-check")
     if missing is None:
         return True
-    if missing.stage_name != "sense-check":
+    if missing != "sense-check":
         return _require_enrich_stage_for_complete(plan=plan, meta=meta, stages=stages)
 
     print(colorize("  Cannot complete: sense-check stage not recorded.", "red"))
@@ -149,12 +166,14 @@ def _require_organize_stage_for_complete(
     meta: dict,
     stages: dict,
 ) -> bool:
-    from .core import _missing_stage_prerequisite  # noqa: PLC0415
-
-    missing = _missing_stage_prerequisite(stages, flow="complete:organize")
+    missing = _first_missing_recorded_stage(stages, through_stage="organize")
     if missing is None:
         return True
-    if missing.stage_name == "observe":
+    if missing == "strategize":
+        print(colorize("  Cannot complete: strategize stage not done yet.", "red"))
+        print(colorize('  Start with: desloppify plan triage --stage strategize --report "{...}"', "dim"))
+        return False
+    if missing == "observe":
         print(colorize("  Cannot complete: no stages done yet.", "red"))
         print(colorize('  Start with: desloppify plan triage --stage observe --report "..."', "dim"))
         return False

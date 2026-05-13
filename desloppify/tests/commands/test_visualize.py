@@ -3,24 +3,15 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from desloppify.app.commands.helpers.runtime import CommandRuntime
-from desloppify.app.output._viz_cmd_context import load_cmd_context
 from desloppify.app.output.tree_text import _aggregate, _print_tree
-from desloppify.app.commands.viz import cmd_viz
-from desloppify.app.output.visualize import (
-    D3_CDN_URL,
-    generate_visualization,
-)
 from desloppify.app.output.visualize_data import (
     _build_tree,
     _collect_file_data,
 )
-from desloppify.base.output.contract import OutputResult
 
 # ===========================================================================
 # esc() — XSS sanitizer (lives in the JS template, test the Python-side
@@ -72,14 +63,14 @@ class TestCollectFileData:
         scan_root.mkdir(parents=True, exist_ok=True)
 
         monkeypatch.setattr(
-            "desloppify.languages.auto_detect_lang",
+            "desloppify.languages.framework.auto_detect_lang",
             lambda _root: "python",
         )
         monkeypatch.setattr(
-            "desloppify.languages.get_lang",
+            "desloppify.languages.framework.get_lang",
             lambda _name: (_ for _ in ()).throw(RuntimeError("plugin load failed")),
         )
-        monkeypatch.setattr("desloppify.languages.available_langs", lambda: ["python"])
+        monkeypatch.setattr("desloppify.languages.framework.available_langs", lambda: ["python"])
 
         rows = _collect_file_data(scan_root, lang=None)
         assert rows == []
@@ -91,11 +82,11 @@ class TestCollectFileData:
         scan_root.mkdir(parents=True, exist_ok=True)
 
         monkeypatch.setattr(
-            "desloppify.languages.auto_detect_lang",
+            "desloppify.languages.framework.auto_detect_lang",
             lambda _root: "python",
         )
         monkeypatch.setattr(
-            "desloppify.languages.get_lang",
+            "desloppify.languages.framework.get_lang",
             lambda _name: (_ for _ in ()).throw(LookupError("unexpected resolution bug")),
         )
 
@@ -595,5 +586,3 @@ class TestPrintTree:
 # ===========================================================================
 # D3_CDN_URL constant
 # ===========================================================================
-
-

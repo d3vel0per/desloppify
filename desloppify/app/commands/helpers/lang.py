@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from desloppify import languages as lang_api
 from desloppify.base.discovery.paths import get_project_root
 from desloppify.base.exception_sets import CommandError
+from desloppify.languages import framework as lang_api
 
 if TYPE_CHECKING:
     from desloppify.languages.framework import LangConfig
@@ -48,6 +47,15 @@ def load_lang_config(lang_name: str):
         ) from exc
 
 
+def load_lang_config_metadata(lang_name: str) -> LangConfig | None:
+    """Load language metadata, isolating broken plugins from unrelated commands."""
+    try:
+        return load_lang_config(lang_name)
+    except LangResolutionError as exc:
+        logger.warning("Skipping broken language plugin metadata for %s: %s", lang_name, exc)
+        return None
+
+
 EXTRA_ROOT_MARKERS = (
     "package.json",
     "pyproject.toml",
@@ -58,19 +66,14 @@ EXTRA_ROOT_MARKERS = (
 )
 
 
-def _cache_once(fn: Callable[[], tuple[str, ...]]) -> Callable[[], tuple[str, ...]]:
-    """Cache a zero-arg function once while preserving cache_clear for tests."""
-    cached = lru_cache(maxsize=1)(fn)
-    return cached
-
-
-@_cache_once
 def _lang_config_markers() -> tuple[str, ...]:
-    """Collect project-root marker files from language plugins + fallback markers."""
+    """Collect current root marker files from language plugins + fallbacks."""
     markers = set(EXTRA_ROOT_MARKERS)
 
     for lang_name in lang_api.available_langs():
-        cfg = load_lang_config(lang_name)
+        cfg = load_lang_config_metadata(lang_name)
+        if cfg is None:
+            continue
         for marker in getattr(cfg, "detect_markers", []) or []:
             if not isinstance(marker, str):
                 continue

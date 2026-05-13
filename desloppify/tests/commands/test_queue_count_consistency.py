@@ -10,7 +10,6 @@ Covers:
 
 from __future__ import annotations
 
-from types import SimpleNamespace
 from unittest.mock import patch
 
 from desloppify.engine._plan.policy.subjective import compute_subjective_visibility
@@ -39,8 +38,10 @@ def _issue(
 
 
 def _state_with_issues(*issues: dict) -> dict:
+    work_items = {f["id"]: f for f in issues}
     return {
-        "issues": {f["id"]: f for f in issues},
+        "work_items": work_items,
+        "issues": work_items,
         "scan_count": 5,
     }
 
@@ -582,19 +583,21 @@ class TestClusterFocusDoesNotTriggerRunScan:
 
     def _make_state_and_plan(self):
         """Two open issues, one in cluster 'auth', one outside."""
-        state: dict = {
-            "issues": {
-                "f1": {
-                    "id": "f1", "detector": "unused", "status": "open",
-                    "file": "src/auth.ts", "tier": 1, "confidence": "high",
-                    "summary": "in cluster", "detail": {},
-                },
-                "f2": {
-                    "id": "f2", "detector": "unused", "status": "open",
-                    "file": "src/utils.ts", "tier": 1, "confidence": "high",
-                    "summary": "outside cluster", "detail": {},
-                },
+        work_items = {
+            "f1": {
+                "id": "f1", "detector": "unused", "status": "open",
+                "file": "src/auth.ts", "tier": 1, "confidence": "high",
+                "summary": "in cluster", "detail": {},
             },
+            "f2": {
+                "id": "f2", "detector": "unused", "status": "open",
+                "file": "src/utils.ts", "tier": 1, "confidence": "high",
+                "summary": "outside cluster", "detail": {},
+            },
+        }
+        state: dict = {
+            "work_items": work_items,
+            "issues": work_items,
             "scan_count": 5,
         }
         plan = {
@@ -633,7 +636,7 @@ class TestClusterFocusDoesNotTriggerRunScan:
         )
 
         state, plan = self._make_state_and_plan()
-        state["issues"]["f1"]["status"] = "resolved"
+        state["work_items"]["f1"]["status"] = "resolved"
         result = build_work_queue(
             state,
             options=QueueBuildOptions(status="open", count=None, plan=plan),
@@ -652,7 +655,7 @@ class TestClusterFocusDoesNotTriggerRunScan:
         )
 
         state, plan = self._make_state_and_plan()
-        state["issues"]["f1"]["status"] = "resolved"
+        state["work_items"]["f1"]["status"] = "resolved"
         breakdown = plan_aware_queue_breakdown(state, plan=plan)
         assert breakdown.objective_actionable >= 1, (
             "active_cluster must not hide items from lifecycle breakdown"
@@ -670,8 +673,8 @@ class TestClusterFocusDoesNotTriggerRunScan:
         )
 
         state, plan = self._make_state_and_plan()
-        state["issues"]["f1"]["status"] = "resolved"
-        state["issues"]["f2"]["status"] = "resolved"
+        state["work_items"]["f1"]["status"] = "resolved"
+        state["work_items"]["f2"]["status"] = "resolved"
         result = build_work_queue(
             state,
             options=QueueBuildOptions(status="open", count=None, plan=plan),
@@ -679,6 +682,53 @@ class TestClusterFocusDoesNotTriggerRunScan:
         run_scan = [i for i in result["items"] if i["id"] == "workflow::run-scan"]
         assert len(run_scan) == 1, (
             "workflow::run-scan should appear when the queue is globally empty"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Stale tracked IDs must not broaden execution to backlog
+# ---------------------------------------------------------------------------
+
+class TestStaleTrackedPlanDoesNotBroadenExecution:
+    def test_stale_plan_shows_run_scan_instead_of_backlog_items(self):
+        """A stale queue_order should drain into postflight, not generic backlog."""
+        from desloppify.engine._work_queue.core import (
+            QueueBuildOptions,
+            build_work_queue,
+        )
+
+        state = {
+            "issues": {
+                "live-issue": {
+                    "id": "live-issue",
+                    "detector": "unused",
+                    "status": "open",
+                    "file": "src/live.ts",
+                    "tier": 1,
+                    "confidence": "high",
+                    "summary": "still open but not tracked by the plan",
+                    "detail": {},
+                },
+            },
+            "scan_count": 5,
+        }
+        plan = {
+            "plan_start_scores": {"strict": 75.0},
+            "queue_order": ["stale-issue"],
+            "skipped": {},
+            "clusters": {},
+            "overrides": {},
+            "refresh_state": {},
+        }
+
+        result = build_work_queue(
+            state,
+            options=QueueBuildOptions(status="open", count=None, plan=plan),
+        )
+
+        ids = [item["id"] for item in result["items"]]
+        assert ids == ["workflow::run-scan"], (
+            "stale tracked IDs should not make all open backlog items execution work"
         )
 
 
@@ -723,6 +773,10 @@ class TestQueueGuardScanPath:
         """_check_queue_order_guard uses build_work_queue which auto-reads
         scan_path from state, so out-of-scope items don't appear in the queue."""
         from desloppify.app.commands.resolve.queue_guard import _check_queue_order_guard
+        from desloppify.app.commands.resolve.plan_load import (
+            DegradedPlanWarningState,
+            ResolvePlanAccess,
+        )
 
         state = {
             "issues": {
@@ -736,22 +790,20 @@ class TestQueueGuardScanPath:
             "grouped": {},
             "new_ids": set(),
         }
+        plan_access = ResolvePlanAccess(
+            plan={"queue_order": ["f1"], "skipped": {}},
+            degraded=False,
+            error_kind=None,
+            warning_state=DegradedPlanWarningState(),
+        )
         with (
-            patch(
-                "desloppify.app.commands.resolve.queue_guard.resolve_plan_load_status",
-                return_value=SimpleNamespace(
-                    degraded=False,
-                    error_kind=None,
-                    plan={"queue_order": ["f1"], "skipped": {}},
-                ),
-            ),
             patch(
                 "desloppify.app.commands.resolve.queue_guard.build_work_queue",
                 return_value=mock_result,
             ) as mock_build,
         ):
             # Should not raise — f1 is at front of queue
-            result = _check_queue_order_guard(state, ["f1"], "fixed")
+            result = _check_queue_order_guard(state, ["f1"], "fixed", plan_access=plan_access)
             assert result is False
             # Verify build_work_queue was called (scan_path resolved internally)
             mock_build.assert_called_once()

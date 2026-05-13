@@ -6,36 +6,56 @@ import copy
 from pathlib import Path
 from types import SimpleNamespace
 
-from desloppify import state as state_mod
-import desloppify.engine.plan_queue as plan_queue_mod
 from desloppify.app.commands.scan.reporting import (
     dimensions as reporting_dimensions_mod,
 )
 from desloppify.app.commands.scan.artifacts import emit_scorecard_badge
 from desloppify.base.exception_sets import CommandError, PacketValidationError
 from desloppify.base.output.terminal import colorize
+from desloppify.engine._plan.constants import WORKFLOW_IMPORT_SCORES_ID
+from desloppify.engine._plan.persistence import (
+    has_living_plan,
+    load_plan,
+    plan_path_for_state,
+)
+from desloppify.engine._plan.sync.workflow_gates import (
+    import_scores_meta_matches,
+    pending_import_scores_meta,
+)
+from desloppify.engine._state.persistence import load_state, save_state
+from desloppify.engine._state.schema import utc_now
 from desloppify.intelligence import integrity as subjective_integrity_mod
 from desloppify.intelligence.review.importing.holistic import import_holistic_issues
 from desloppify.intelligence.review.importing.contracts_models import (
     AssessmentImportPolicyModel,
 )
+from desloppify.state_score_snapshot import score_snapshot
 
 from ..assessment_integrity import (
     bind_scorecard_subjective_at_target,
     subjective_at_target_dimensions,
 )
-from . import helpers as import_helpers_mod
 from .flags import (
-    ImportFlagValidationError,
     ReviewImportConfig,
     build_import_load_config,
     clear_provisional_override_flags,
     imported_assessment_keys,
     mark_manual_override_assessments_provisional,
-    validate_import_flag_combos,
 )
-from .plan_sync import sync_plan_after_import
-from .results import print_import_results
+from .output import (
+    print_assessment_mode_banner,
+    print_assessment_policy_notice,
+    print_import_load_errors,
+)
+from ..state_payloads import append_assessment_import_audit
+from .policy import assessment_policy_model_from_payload
+from .parse import (
+    ImportPayloadLoadError,
+    load_import_issues_data,
+    resolve_override_context,
+)
+from .plan_sync import PlanImportSyncRequest, sync_plan_after_import
+from .results import report_review_import_outcome
 
 _SCORECARD_SUBJECTIVE_AT_TARGET = bind_scorecard_subjective_at_target(
     reporting_dimensions_mod=reporting_dimensions_mod,
@@ -50,32 +70,22 @@ def _resolve_import_payload(
     import_config: ReviewImportConfig,
 ) -> tuple[dict, bool, str | None]:
     """Validate import flags and load payload with policy checks."""
-    override_enabled, override_attest = import_helpers_mod.resolve_override_context(
+    override_enabled, override_attest = resolve_override_context(
         manual_override=import_config.manual_override,
         manual_attest=import_config.manual_attest,
     )
     try:
-        validate_import_flag_combos(
-            attested_external=import_config.attested_external,
-            allow_partial=import_config.allow_partial,
-            override_enabled=override_enabled,
-            override_attest=override_attest,
-        )
-    except ImportFlagValidationError as exc:
-        raise CommandError(str(exc), exit_code=1) from exc
-
-    try:
-        issues_data = import_helpers_mod.load_import_issues_data(
+        issues_data = load_import_issues_data(
             import_file,
-            config=build_import_load_config(
+            options=build_import_load_config(
                 lang_name=lang_name,
                 import_config=import_config,
                 override_enabled=override_enabled,
                 override_attest=override_attest,
             ),
         )
-    except import_helpers_mod.ImportPayloadLoadError as exc:
-        import_helpers_mod.print_import_load_errors(
+    except ImportPayloadLoadError as exc:
+        print_import_load_errors(
             exc.errors,
             import_file=str(import_file),
             colorize_fn=colorize,
@@ -89,7 +99,7 @@ def _build_working_state(state: dict, state_file) -> dict:
     """Return state snapshot used for import mutation/dry-run rendering."""
     state_path = Path(state_file) if state_file is not None else None
     if state_path is not None and state_path.exists():
-        return copy.deepcopy(state_mod.load_state(state_path))
+        return copy.deepcopy(load_state(state_path))
     return copy.deepcopy(state)
 
 
@@ -138,14 +148,17 @@ def _append_assessment_import_audit(
     provisional_count: int,
     override_attest: str | None,
     import_file,
+    import_payload: dict,
 ) -> None:
     """Record audit metadata for assessment-bearing import payloads."""
     if not assessment_policy.assessments_present:
         return
-    audit = working_state.setdefault("assessment_import_audit", [])
-    audit.append(
+    provenance = import_payload.get("provenance")
+    provenance_dict = provenance if isinstance(provenance, dict) else {}
+    append_assessment_import_audit(
+        working_state,
         {
-            "timestamp": state_mod.utc_now(),
+            "timestamp": utc_now(),
             "mode": assessment_policy.mode,
             "trusted": bool(assessment_policy.trusted),
             "reason": assessment_policy.reason,
@@ -155,6 +168,7 @@ def _append_assessment_import_audit(
             "provisional_count": int(provisional_count),
             "attest": (override_attest or "").strip(),
             "import_file": str(import_file),
+            "packet_sha256": str(provenance_dict.get("packet_sha256", "")).strip(),
         }
     )
 
@@ -173,15 +187,17 @@ def _persist_import_state(
     """Persist imported state and synchronize the work plan."""
     state.clear()
     state.update(working_state)
-    state_mod.save_state(state, state_file)
+    save_state(state, state_file)
     sync_plan_after_import(
         state,
         diff,
         assessment_mode,
-        state_file=state_file,
-        config=config,
-        import_file=import_file,
-        import_payload=import_payload,
+        request=PlanImportSyncRequest(
+            state_file=state_file,
+            config=config,
+            import_file=import_file,
+            import_payload=import_payload,
+        ),
     )
 
 
@@ -196,14 +212,14 @@ def _guard_pending_import_scores_match(
     """Refuse durable imports that do not match the queued score-import batch."""
     if assessment_policy.mode not in {"trusted_internal", "attested_external"}:
         return
-    plan_path = plan_queue_mod.plan_path_for_state(Path(state_file))
-    if not plan_queue_mod.has_living_plan(plan_path):
+    plan_path = plan_path_for_state(Path(state_file))
+    if not has_living_plan(plan_path):
         return
-    plan = plan_queue_mod.load_plan(plan_path)
-    if plan_queue_mod.WORKFLOW_IMPORT_SCORES_ID not in plan.get("queue_order", []):
+    plan = load_plan(plan_path)
+    if WORKFLOW_IMPORT_SCORES_ID not in plan.get("queue_order", []):
         return
-    pending_meta = plan_queue_mod.pending_import_scores_meta(plan, state)
-    matches, reason = plan_queue_mod.import_scores_meta_matches(
+    pending_meta = pending_import_scores_meta(plan, state)
+    matches, reason = import_scores_meta_matches(
         pending_meta,
         import_file=import_file,
         import_payload=issues_data,
@@ -211,8 +227,8 @@ def _guard_pending_import_scores_match(
     if matches:
         return
     expected_file = ""
-    if isinstance(pending_meta, dict):
-        expected_file = str(pending_meta.get("import_file", "")).strip()
+    if pending_meta is not None:
+        expected_file = pending_meta.import_file.strip()
     raise CommandError(
         "Refusing durable score import: the pending "
         "`workflow::import-scores` task is bound to a different review batch.\n"
@@ -288,13 +304,13 @@ def do_import(
     )
 
     assessment_policy: AssessmentImportPolicyModel = (
-        import_helpers_mod.assessment_policy_model_from_payload(issues_data)
+        assessment_policy_model_from_payload(issues_data)
     )
-    import_helpers_mod.print_assessment_mode_banner(
+    print_assessment_mode_banner(
         assessment_policy.to_dict(),
         colorize_fn=colorize,
     )
-    import_helpers_mod.print_assessment_policy_notice(
+    print_assessment_policy_notice(
         assessment_policy.to_dict(),
         import_file=str(import_file),
         colorize_fn=colorize,
@@ -307,7 +323,7 @@ def do_import(
         assessment_policy=assessment_policy,
     )
 
-    prev = state_mod.score_snapshot(state)
+    prev = score_snapshot(state)
     working_state = _build_working_state(state, state_file)
 
     diff = import_holistic_issues(issues_data, working_state, lang.name)
@@ -324,6 +340,7 @@ def do_import(
         provisional_count=provisional_count,
         override_attest=override_attest,
         import_file=import_file,
+        import_payload=issues_data,
     )
 
     if not dry_run:
@@ -339,7 +356,7 @@ def do_import(
         )
 
     display_state = state if not dry_run else working_state
-    print_import_results(
+    report_review_import_outcome(
         state=display_state,
         lang_name=lang.name,
         config=resolved_import_config.config,
@@ -366,46 +383,36 @@ def do_validate_import(
 ) -> None:
     """Validate import payload/policy and print mode without mutating state."""
     resolved_import_config = import_config or ReviewImportConfig()
-    override_enabled, override_attest = import_helpers_mod.resolve_override_context(
+    override_enabled, override_attest = resolve_override_context(
         manual_override=resolved_import_config.manual_override,
         manual_attest=resolved_import_config.manual_attest,
     )
     try:
-        validate_import_flag_combos(
-            attested_external=resolved_import_config.attested_external,
-            allow_partial=resolved_import_config.allow_partial,
-            override_enabled=override_enabled,
-            override_attest=override_attest,
-        )
-    except ImportFlagValidationError as exc:
-        raise CommandError(str(exc), exit_code=1) from exc
-
-    try:
-        issues_data = import_helpers_mod.load_import_issues_data(
+        issues_data = load_import_issues_data(
             import_file,
-            config=build_import_load_config(
+            options=build_import_load_config(
                 lang_name=lang.name,
                 import_config=resolved_import_config,
                 override_enabled=override_enabled,
                 override_attest=override_attest,
             ),
         )
-    except import_helpers_mod.ImportPayloadLoadError as exc:
-        import_helpers_mod.print_import_load_errors(
+    except ImportPayloadLoadError as exc:
+        print_import_load_errors(
             exc.errors,
             import_file=str(import_file),
             colorize_fn=colorize,
         )
         raise PacketValidationError("import payload validation failed", exit_code=1) from exc
 
-    assessment_policy = import_helpers_mod.assessment_policy_model_from_payload(
+    assessment_policy = assessment_policy_model_from_payload(
         issues_data
     )
-    import_helpers_mod.print_assessment_mode_banner(
+    print_assessment_mode_banner(
         assessment_policy.to_dict(),
         colorize_fn=colorize,
     )
-    import_helpers_mod.print_assessment_policy_notice(
+    print_assessment_policy_notice(
         assessment_policy.to_dict(),
         import_file=str(import_file),
         colorize_fn=colorize,
@@ -421,7 +428,6 @@ def do_validate_import(
 
 
 __all__ = [
-    "ImportFlagValidationError",
     "ReviewImportConfig",
     "do_import",
     "do_validate_import",

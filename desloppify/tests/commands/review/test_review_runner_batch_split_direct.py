@@ -72,6 +72,37 @@ def test_handle_successful_attempt_core_recovers_from_stdout_fallback(tmp_path) 
     assert "recovered" in log_file.read_text(encoding="utf-8").lower()
 
 
+def test_handle_successful_attempt_core_treats_validator_exception_as_invalid(tmp_path) -> None:
+    output_file = tmp_path / "out.json"
+    output_file.write_text('{"ok": true}\n', encoding="utf-8")
+    log_file = tmp_path / "run.log"
+
+    deps = CodexBatchRunnerDeps(
+        timeout_seconds=30,
+        subprocess_run=object(),
+        timeout_error=TimeoutError,
+        safe_write_text_fn=lambda path, text: Path(path).write_text(text, encoding="utf-8"),
+        sleep_fn=lambda _seconds: None,
+        validate_output_fn=lambda _path: (_ for _ in ()).throw(
+            KeyError("missing required field")
+        ),
+        output_validation_grace_seconds=0.0,
+    )
+
+    rc = runner_success_mod.handle_successful_attempt_core(
+        result=_ExecutionResult(code=0, stdout_text="", stderr_text=""),
+        output_file=output_file,
+        log_file=log_file,
+        deps=deps,
+        log_sections=["header"],
+        default_validate_fn=lambda _path: True,
+        monotonic_fn=lambda: 100.0,
+    )
+
+    assert rc == 1
+    assert "missing or invalid" in log_file.read_text(encoding="utf-8").lower()
+
+
 def test_core_models_normalized_issue_payload_round_trip() -> None:
     issue = core_models_mod.NormalizedBatchIssue(
         dimension="naming_quality",
@@ -157,13 +188,24 @@ def test_core_normalize_helpers_and_batch_normalization() -> None:
         "naming_quality",
         {
             "strengths": ["clear modules"],
-            "issue_character": "mostly local",
+            "dimension_character": "mostly local",
             "score_rationale": "x" * 60,
         },
         log_fn=lambda _msg: None,
     )
     assert judgment is not None
-    assert judgment["issue_character"] == "mostly local"
+    assert judgment["dimension_character"] == "mostly local"
+
+    aliased_judgment = core_normalize_mod._validate_dimension_judgment(
+        "logic_clarity",
+        {
+            "dimension_character": "judgment character is required",
+            "score_rationale": "y" * 60,
+        },
+        log_fn=lambda _msg: None,
+    )
+    assert aliased_judgment is not None
+    assert aliased_judgment["dimension_character"] == "judgment character is required"
 
     quality = core_normalize_mod._compute_batch_quality(
         assessments={"naming_quality": 80.0},
@@ -212,7 +254,7 @@ def test_core_normalize_helpers_and_batch_normalization() -> None:
         "dimension_judgment": {
             "naming_quality": {
                 "strengths": ["Naming conventions are mostly consistent."],
-                "issue_character": "Inconsistency is isolated to a few ambiguous identifiers.",
+                "dimension_character": "Inconsistency is isolated to a few ambiguous identifiers.",
                 "score_rationale": (
                     "Most modules use descriptive names and consistent style, but a handful of "
                     "generic names still obscure intent at handoff points. "
@@ -221,7 +263,7 @@ def test_core_normalize_helpers_and_batch_normalization() -> None:
             }
         },
     }
-    assessments, issues_payload, notes_payload, judgments, norm_quality = core_normalize_mod.normalize_batch_result(
+    assessments, issues_payload, notes_payload, judgments, norm_quality, _ctx = core_normalize_mod.normalize_batch_result(
         payload,
         {"naming_quality"},
         max_batch_issues=5,

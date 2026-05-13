@@ -2,21 +2,23 @@
 
 from __future__ import annotations
 
-import desloppify.intelligence.narrative.core as narrative_mod
-from desloppify import state as state_mod
+import desloppify.intelligence.narrative.core as narrative_core
 from desloppify.app.commands.helpers.query import write_query
 from desloppify.app.commands.helpers.queue_progress import show_score_with_plan_context
-from desloppify.app.commands.scan.reporting import (
-    dimensions as reporting_dimensions_mod,
-)
+from desloppify.app.commands.scan.reporting import dimensions as reporting_dimensions
 from desloppify.base.config import target_strict_score_from_config
 from desloppify.base.output.terminal import colorize
 from desloppify.intelligence.narrative.core import NarrativeContext
 
-from . import helpers as import_helpers_mod
+from .output import (
+    print_assessments_summary,
+    print_open_review_summary,
+    print_review_import_scores_and_integrity,
+    print_skipped_validation_details,
+)
 
 
-def print_import_results(
+def report_review_import_outcome(
     *,
     state: dict,
     lang_name: str,
@@ -28,8 +30,8 @@ def print_import_results(
     assessment_policy,
     scorecard_subjective_at_target_fn,
 ) -> None:
-    """Print import results, scores, and write query.json."""
-    narrative = narrative_mod.compute_narrative(
+    """Render review import output and refresh query.json."""
+    narrative = narrative_core.compute_narrative(
         state,
         NarrativeContext(lang=lang_name, command="review"),
     )
@@ -54,20 +56,19 @@ def print_import_results(
                 "yellow",
             )
         )
-    import_helpers_mod.print_skipped_validation_details(diff, colorize_fn=colorize)
-    import_helpers_mod.print_assessments_summary(state, colorize_fn=colorize)
-    next_command = import_helpers_mod.print_open_review_summary(
+    print_skipped_validation_details(diff, colorize_fn=colorize)
+    print_assessments_summary(state, colorize_fn=colorize)
+    next_command = print_open_review_summary(
         state,
         colorize_fn=colorize,
     )
     show_score_with_plan_context(state, prev)
-    at_target = import_helpers_mod.print_review_import_scores_and_integrity(
+    at_target = print_review_import_scores_and_integrity(
         state,
         config or {},
-        state_mod=state_mod,
         target_strict_score_from_config_fn=target_strict_score_from_config,
         subjective_at_target_fn=scorecard_subjective_at_target_fn,
-        subjective_rerun_command_fn=reporting_dimensions_mod.subjective_rerun_command,
+        subjective_rerun_command_fn=reporting_dimensions.subjective_rerun_command,
         colorize_fn=colorize,
     )
 
@@ -98,4 +99,4 @@ def print_import_results(
     )
 
 
-__all__ = ["print_import_results"]
+__all__ = ["report_review_import_outcome"]

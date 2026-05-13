@@ -9,12 +9,15 @@ from pathlib import Path
 import desloppify.app.commands.plan.queue_render as queue_render_mod
 import desloppify.app.commands.plan.repair_state as repair_state_mod
 import desloppify.app.commands.plan.triage.workflow as workflow_mod
-from desloppify.app.commands.helpers.runtime import CommandRuntime
+from desloppify.app.commands.helpers.command_runtime import CommandRuntime
 from desloppify.engine._state.persistence import load_state
 from desloppify.engine._state.schema import empty_state
 
 
-def test_load_state_recovers_runtime_state_from_saved_plan(tmp_path: Path) -> None:
+def test_load_state_recovers_runtime_state_from_saved_plan(
+    tmp_path: Path,
+    capsys,
+) -> None:
     """Missing state file should recover current review issues from sibling plan.json."""
     plan = {
         "queue_order": ["review::src/foo.ts::abcd1234"],
@@ -35,18 +38,44 @@ def test_load_state_recovers_runtime_state_from_saved_plan(tmp_path: Path) -> No
 
     state = load_state(tmp_path / "state-typescript.json")
 
-    assert "review::src/foo.ts::abcd1234" in state["issues"]
+    assert "review::src/foo.ts::abcd1234" in state["work_items"]
     assert state["scan_metadata"] == {
         "source": "plan_reconstruction",
         "plan_queue_available": True,
         "reconstructed_issue_count": 1,
     }
+    assert "State file missing" in capsys.readouterr().err
+
+
+def test_saved_plan_recovery_gives_holistic_items_actionable_context(
+    tmp_path: Path,
+) -> None:
+    issue_id = "review::.::holistic::authorization_consistency::ok6"
+    plan = {
+        "queue_order": [issue_id],
+        "clusters": {},
+        "epic_triage_meta": {"triage_stages": {"observe": {"report": "done"}}},
+        "skipped": {},
+    }
+    (tmp_path / "plan.json").write_text(json.dumps(plan))
+
+    state = load_state(tmp_path / "state-typescript.json")
+
+    item = state["work_items"][issue_id]
+    assert item["summary"] != issue_id
+    assert item["summary"] == (
+        "Recovered holistic review item for authorization consistency: ok6"
+    )
+    assert item["detail"]["dimension"] == "authorization_consistency"
+    assert item["detail"]["recovered_from_plan"] is True
+    assert item["detail"]["evidence"]
+    assert "Re-run or re-import" in item["detail"]["suggestion"]
 
 
 def test_load_state_drops_stale_reconstructed_state_without_live_plan(tmp_path: Path) -> None:
     """Persisted plan-derived state should clear when the live plan disappears."""
     state = empty_state()
-    state["issues"] = {
+    state["work_items"] = {
         "review::src/foo.ts::abcd1234": {
             "id": "review::src/foo.ts::abcd1234",
             "status": "open",
@@ -72,7 +101,7 @@ def test_load_state_keeps_existing_state_when_saved_plan_load_is_degraded(
 ) -> None:
     """State recovery should treat saved-plan load failures as degraded, not silently rebuild."""
     state = empty_state()
-    state["issues"] = {
+    state["work_items"] = {
         "review::src/foo.ts::abcd1234": {
             "id": "review::src/foo.ts::abcd1234",
             "status": "open",
@@ -143,7 +172,7 @@ def test_cmd_plan_queue_uses_recovered_runtime_state(monkeypatch, capsys) -> Non
     args = argparse.Namespace(top=30, cluster=None, include_skipped=False, sort="priority")
     queue_render_mod.cmd_plan_queue(args)
 
-    out = capsys.readouterr().out
+    capsys.readouterr()
     assert captured_states
     assert "review::src/foo.ts::abcd1234" in captured_states[0]["issues"]
 
@@ -183,7 +212,7 @@ def test_run_triage_workflow_uses_recovered_runtime_state(monkeypatch, capsys) -
             )
 
     monkeypatch.setattr(
-        workflow_mod._display_mod,
+        workflow_mod,
         "cmd_triage_dashboard",
         lambda args, services=None: calls.append(services.command_runtime(args).state),
     )
@@ -238,5 +267,83 @@ def test_cmd_plan_repair_state_rebuilds_persisted_state(
         "plan_queue_available": True,
         "reconstructed_issue_count": 1,
     }
-    assert "review::src/foo.ts::abcd1234" in repaired["issues"]
+    assert "review::src/foo.ts::abcd1234" in repaired["work_items"]
     assert "Rebuilt state-typescript.json from plan.json" in capsys.readouterr().out
+
+
+def test_cmd_plan_repair_state_restores_skips_into_scan_backed_state(
+    monkeypatch,
+    tmp_path: Path,
+    capsys,
+) -> None:
+    """Repair should restore surviving plan skip dispositions after a scan overwrote state."""
+    skipped_id = "security::src/order.rs::security::hardcoded_secret_name"
+    plan = {
+        "queue_order": [],
+        "clusters": {},
+        "epic_triage_meta": {"triage_stages": {"observe": {"report": "done"}}},
+        "skipped": {
+            skipped_id: {
+                "issue_id": skipped_id,
+                "kind": "permanent",
+                "note": "Known generated fixture",
+                "attestation": "reviewed and not gaming",
+            }
+        },
+    }
+    (tmp_path / "plan.json").write_text(json.dumps(plan))
+    state = empty_state()
+    state["scan_metadata"] = {"source": "scan"}
+    state["scan_count"] = 3
+    runtime = CommandRuntime(
+        config={},
+        state=state,
+        state_path=tmp_path / "state-rust.json",
+    )
+    monkeypatch.setattr(repair_state_mod, "command_runtime", lambda _args: runtime)
+
+    repair_state_mod.cmd_plan_repair_state(argparse.Namespace())
+
+    repaired = json.loads((tmp_path / "state-rust.json").read_text())
+    item = repaired["work_items"][skipped_id]
+    assert item["status"] == "wontfix"
+    assert item["note"] == "Known generated fixture"
+    assert item["detail"]["recovered_skip_kind"] == "permanent"
+    assert "Restored 1 plan skip disposition" in capsys.readouterr().out
+
+
+def test_cmd_plan_repair_state_restores_false_positive_skip(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    skipped_id = "review::.::holistic::api_surface::ok2"
+    plan = {
+        "queue_order": [],
+        "clusters": {},
+        "epic_triage_meta": {"triage_stages": {"observe": {"report": "done"}}},
+        "skipped": {
+            skipped_id: {
+                "issue_id": skipped_id,
+                "kind": "false_positive",
+                "reason": "Observe sampling marked it exaggerated",
+                "attestation": "reviewed and not gaming",
+            }
+        },
+    }
+    (tmp_path / "plan.json").write_text(json.dumps(plan))
+    state = empty_state()
+    state["scan_metadata"] = {"source": "scan"}
+    runtime = CommandRuntime(
+        config={},
+        state=state,
+        state_path=tmp_path / "state-typescript.json",
+    )
+    monkeypatch.setattr(repair_state_mod, "command_runtime", lambda _args: runtime)
+
+    repair_state_mod.cmd_plan_repair_state(argparse.Namespace())
+
+    repaired = json.loads((tmp_path / "state-typescript.json").read_text())
+    item = repaired["work_items"][skipped_id]
+    assert item["status"] == "false_positive"
+    assert item["summary"] != skipped_id
+    assert item["detail"]["dimension"] == "api_surface"

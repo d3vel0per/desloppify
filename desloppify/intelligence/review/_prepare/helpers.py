@@ -4,20 +4,16 @@ from __future__ import annotations
 
 from typing import Any
 
-from desloppify.base.discovery.file_paths import rel
-from desloppify.engine.policy.zones import (
-    REVIEW_SELECTION_EXCLUDED_ZONES,
-    zone_in,
-)
-
 HOLISTIC_WORKFLOW = [
     "Read .desloppify/query.json for context, excerpts, and investigation batches",
-    "For each batch: start from listed seed files, then explore likely hotspots/unreviewed neighbors; evaluate the batch's dimension (each batch covers exactly one dimension; batches are independent — parallelize)",
+    "For each batch: explore the codebase freely from this dimension's perspective; evaluate the batch's dimension (each batch covers exactly one dimension; batches are independent — parallelize)",
     "Cross-reference issues with the sibling_behavior and convention data",
     "IMPORTANT: issues must be defects only — never positive observations. High scores capture quality; issues capture problems.",
     "Write ALL issues to issues.json — do NOT fix code before importing. Import creates tracked state entries that let desloppify correlate fixes to issues.",
     "Codex: desloppify review --run-batches --runner codex --parallel --scan-after-import",
+    "OpenCode: desloppify review --run-batches --runner opencode --parallel --scan-after-import",
     "Claude / other agent: desloppify review --run-batches --dry-run → launch one subagent per prompt file (all in parallel) → desloppify review --import-run <run-dir> --scan-after-import",
+    "Rovo Dev: desloppify review --run-batches --runner rovodev --parallel --scan-after-import",
     "Cloud/external: run `desloppify review --external-start --external-runner claude`, follow the session template, then run the printed `--external-submit` command",
     "Fallback path: `desloppify review --import issues.json` (issues only). Use manual override only for emergency/provisional imports.",
     "AFTER importing: run `desloppify show review --status open` to see the work queue, then fix each issue in code and `desloppify plan resolve <id>`",
@@ -33,24 +29,13 @@ def append_full_sweep_batch(
     max_files: int | None = None,
 ) -> None:
     """Append an optional cross-cutting full-codebase batch."""
+    del all_files, lang, max_files
     if not dims:
-        return
-    all_rel_files: list[str] = []
-    for filepath in all_files:
-        if lang.zone_map is not None:
-            zone = lang.zone_map.get(filepath)
-            if zone_in(zone, REVIEW_SELECTION_EXCLUDED_ZONES):
-                continue
-        all_rel_files.append(rel(filepath))
-        if isinstance(max_files, int) and max_files > 0 and len(all_rel_files) >= max_files:
-            break
-    if not all_rel_files:
         return
     batches.append(
         {
             "name": "Full Codebase Sweep",
             "dimensions": list(dims),
-            "files_to_read": all_rel_files,
             "why": "thorough default: evaluate cross-cutting quality across all production files",
         }
     )

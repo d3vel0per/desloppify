@@ -45,15 +45,20 @@ _RUNNER_AUTH_PHRASES = (
 )
 _FAILURE_HINT_BY_CATEGORY = {
     "runner_missing": (
-        "codex CLI not found on PATH. Install Codex CLI and verify `codex --version`."
+        "Runner CLI not found on PATH. "
+        "Install the runner (codex, opencode, or acli for rovodev) and verify it is on your PATH."
     ),
-    "runner_auth": "codex runner appears unauthenticated. Run `codex login` and retry.",
+    "runner_auth": (
+        "Runner appears unauthenticated. "
+        "For Codex run `codex login`; for OpenCode check your auth configuration; "
+        "for Rovo Dev run `acli rovodev auth login`."
+    ),
     "usage_limit": (
-        "Codex usage quota is exhausted for this account. "
+        "Runner usage quota is exhausted for this account. "
         "Wait for reset or add credits, then rerun failed batches."
     ),
     "stream_disconnect": (
-        "Transient Codex connectivity issue detected. Retry with "
+        "Transient runner connectivity issue detected. Retry with "
         "`--batch-max-retries 2 --batch-retry-backoff-seconds 2` and, if needed, "
         "lower concurrency via `--max-parallel-batches 1`."
     ),
@@ -61,12 +66,17 @@ _FAILURE_HINT_BY_CATEGORY = {
 
 
 def _is_runner_missing(text: str) -> bool:
-    return (
-        "codex not found" in text
-        or ("no such file or directory" in text and "$ codex " in text)
-        or ("errno 2" in text and "codex" in text)
-        or ("winerror 2" in text and "codex" in text)
-    )
+    # Rovo Dev's binary is ``acli``; treat both names as runner candidates.
+    for runner_name in ("codex", "opencode", "acli"):
+        if f"{runner_name} not found" in text:
+            return True
+        if "no such file or directory" in text and f"$ {runner_name} " in text:
+            return True
+        if "errno 2" in text and runner_name in text:
+            return True
+        if "winerror 2" in text and runner_name in text:
+            return True
+    return False
 
 
 def _is_runner_auth_failure(text: str) -> bool:
@@ -144,7 +154,9 @@ def summarize_failure_categories(*, failures: list[int], logs_dir: Path) -> dict
             category = "missing_log"
         else:
             try:
-                category = classify_runner_failure(log_file.read_text())
+                category = classify_runner_failure(
+                    log_file.read_text(encoding="utf-8", errors="replace")
+                )
             except OSError:
                 category = "log_read_error"
         categories[category] = categories.get(category, 0) + 1
@@ -180,7 +192,7 @@ def _skill_file_hint(text: str) -> str | None:
         return None
     return (
         "Codex loaded an invalid local skill file. Fix/remove malformed "
-        "SKILL.md entries under `~/.codex/skills` to reduce runner noise."
+        "entries under `~/.codex/` (AGENTS.md or skills/) to reduce runner noise."
     )
 
 
@@ -191,7 +203,7 @@ def runner_failure_hints(*, failures: list[int], logs_dir: Path) -> list[str]:
         log_file = logs_dir / f"batch-{idx + 1}.log"
         raw = ""
         try:
-            raw = log_file.read_text()
+            raw = log_file.read_text(encoding="utf-8", errors="replace")
         except OSError as exc:
             log_best_effort_failure(
                 logger,
@@ -216,7 +228,9 @@ def any_restricted_sandbox_failures(*, failures: list[int], logs_dir: Path) -> b
         log_file = logs_dir / f"batch-{idx + 1}.log"
         text = ""
         try:
-            text = _normalize_runner_failure_text(log_file.read_text())
+            text = _normalize_runner_failure_text(
+                log_file.read_text(encoding="utf-8", errors="replace")
+            )
         except OSError as exc:
             log_best_effort_failure(
                 logger,

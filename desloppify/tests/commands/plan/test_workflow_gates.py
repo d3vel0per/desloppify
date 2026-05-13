@@ -13,9 +13,9 @@ from __future__ import annotations
 
 import argparse
 
-import desloppify.app.commands.plan.override_resolve_cmd as resolve_mod
-import desloppify.app.commands.plan.override_resolve_workflow as resolve_workflow_mod
-import desloppify.app.commands.plan.override_misc as misc_mod
+import desloppify.app.commands.plan.override.misc as misc_mod
+import desloppify.app.commands.plan.override.resolve_cmd as resolve_mod
+import desloppify.app.commands.plan.override.resolve_workflow as resolve_workflow_mod
 from desloppify.engine._plan.schema import empty_plan
 from desloppify.engine._plan.constants import (
     WORKFLOW_CREATE_PLAN_ID,
@@ -115,7 +115,7 @@ def _mock_state(monkeypatch, state):
     monkeypatch.setattr(state_mod_real, "load_state", lambda path=None: state)
     # Also patch the module-level import used in the split modules
     monkeypatch.setattr(resolve_workflow_mod.state_mod, "load_state", lambda path=None: state)
-    monkeypatch.setattr(misc_mod.state_mod, "load_state", lambda path=None: state)
+    monkeypatch.setattr(misc_mod, "load_state", lambda path=None: state)
 
 
 # ===========================================================================

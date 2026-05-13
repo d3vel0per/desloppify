@@ -17,17 +17,21 @@ import desloppify.app.commands.plan.triage.lifecycle as triage_lifecycle_mod
 import desloppify.app.commands.plan.triage.runner.codex_runner as codex_runner_mod
 import desloppify.app.commands.plan.triage.runner.orchestrator_claude as orchestrator_claude_mod
 import desloppify.app.commands.plan.triage.runner.orchestrator_codex_observe as orchestrator_observe_mod
+import desloppify.app.commands.plan.triage.runner.orchestrator_codex_pipeline as orchestrator_pipeline_mod
 import desloppify.app.commands.plan.triage.runner.orchestrator_codex_pipeline_completion as orchestrator_pipeline_completion_mod
 import desloppify.app.commands.plan.triage.runner.orchestrator_codex_pipeline_context as orchestrator_pipeline_context_mod
-import desloppify.app.commands.plan.triage.runner.orchestrator_codex_pipeline as orchestrator_pipeline_mod
 import desloppify.app.commands.plan.triage.runner.orchestrator_codex_pipeline_execution as orchestrator_pipeline_execution_mod
 import desloppify.app.commands.plan.triage.runner.orchestrator_codex_sense as orchestrator_sense_mod
 import desloppify.app.commands.plan.triage.runner.orchestrator_common as orchestrator_common_mod
+import desloppify.app.commands.plan.triage.stages.organize as organize_stage_mod
 import desloppify.app.commands.plan.triage.validation.completion_policy as completion_policy_mod
 import desloppify.app.commands.plan.triage.validation.completion_stages as completion_stages_mod
-import desloppify.app.commands.plan.triage.validation.core as stage_validation_mod
 import desloppify.app.commands.plan.triage.validation.enrich_checks as enrich_checks_mod
+from desloppify.app.commands.plan.triage.runner.orchestrator_codex_pipeline_execution import (
+    StageExecutionResult,
+)
 from desloppify.base.exception_sets import CommandError
+from desloppify.engine.plan_triage import build_triage_snapshot
 
 
 def _make_stage_context(
@@ -58,10 +62,28 @@ def _make_stage_context(
 
 
 def test_completion_policy_helpers_cover_success_and_fail_paths(monkeypatch, capsys) -> None:
-    monkeypatch.setattr(completion_policy_mod, "manual_clusters_with_issues", lambda _plan: ["c1"])
-    monkeypatch.setattr(completion_policy_mod, "unenriched_clusters", lambda _plan: [])
+    monkeypatch.setattr(
+        completion_policy_mod,
+        "scoped_manual_clusters_with_issues",
+        lambda _plan, _state=None: ["c1"],
+    )
+    monkeypatch.setattr(completion_policy_mod, "active_triage_issue_scope", lambda _plan, _state=None: None)
+    monkeypatch.setattr(
+        completion_policy_mod,
+        "open_review_ids_from_state",
+        lambda _state: {"review::a.py::id1"},
+    )
+    monkeypatch.setattr(completion_policy_mod, "triage_coverage", lambda _plan, open_review_ids: (1, 1, []))
+    monkeypatch.setattr(completion_policy_mod, "unenriched_clusters", lambda _plan, _state=None: [])
     monkeypatch.setattr(completion_policy_mod, "unclustered_review_issues", lambda _plan, _state: [])
     assert completion_policy_mod._completion_clusters_valid({"clusters": {}}, state={}) is True
+    readiness = completion_policy_mod.evaluate_completion_readiness(
+        {"clusters": {}},
+        state={},
+    )
+    assert readiness.ok is True
+    assert readiness.organized == 1
+    assert readiness.total == 1
 
     assert completion_policy_mod._resolve_completion_strategy("keep", meta={}) == "keep"
     assert completion_policy_mod._resolve_completion_strategy(None, meta={}) is None
@@ -108,6 +130,26 @@ def test_completion_policy_helpers_cover_success_and_fail_paths(monkeypatch, cap
 
     out = capsys.readouterr().out
     assert "Strategy too short" in out
+
+
+def test_runner_validate_completion_uses_shared_completion_boundary(monkeypatch, tmp_path: Path) -> None:
+    import desloppify.app.commands.plan.triage.runner.stage_validation as stage_validation_mod
+
+    monkeypatch.setattr(
+        stage_validation_mod,
+        "evaluate_completion_readiness",
+        lambda _plan, _state, require_confirmed_stages=False: completion_policy_mod.CompletionReadiness(
+            ok=True,
+            message="Advisory: shared boundary hit",
+            organized=2,
+            total=2,
+        ),
+    )
+
+    ok, message = stage_validation_mod.validate_completion({}, {}, tmp_path)
+
+    assert ok is True
+    assert message == "Advisory: shared boundary hit"
 
 
 def test_completion_stage_helpers_include_gate_and_auto_confirm_defaults(monkeypatch, capsys) -> None:
@@ -227,6 +269,108 @@ def test_confirmation_modules_stage_presence_guards(capsys) -> None:
     assert "Cannot confirm" in out
 
 
+def test_validate_organize_submission_passes_state_to_enrichment_gate(monkeypatch) -> None:
+    import desloppify.app.commands.plan.triage.stages.evidence_parsing as evidence_parsing_mod
+
+    captured: dict[str, object] = {}
+    state = {"issues": {"review::closed-only": {"status": "closed", "detector": "review"}}}
+
+    monkeypatch.setattr(organize_stage_mod, "open_review_ids_from_state", lambda _state: set())
+    monkeypatch.setattr(
+        organize_stage_mod, "auto_confirm_reflect_for_organize", lambda **_kwargs: True
+    )
+    monkeypatch.setattr(
+        organize_stage_mod,
+        "_manual_clusters_or_error",
+        lambda _plan, open_review_ids=None: ["manual"],
+    )
+
+    def _capture_enriched(plan, actual_state):
+        captured["plan"] = plan
+        captured["state"] = actual_state
+        return True
+
+    monkeypatch.setattr(organize_stage_mod, "_clusters_enriched_or_error", _capture_enriched)
+    monkeypatch.setattr(
+        organize_stage_mod, "_unclustered_review_issues_or_error", lambda _plan, _state: True
+    )
+    monkeypatch.setattr(
+        organize_stage_mod, "_validate_organize_against_ledger_or_error", lambda **_kwargs: True
+    )
+    monkeypatch.setattr(
+        organize_stage_mod, "validate_backlog_promotions_executed", lambda **_kwargs: []
+    )
+    monkeypatch.setattr(
+        organize_stage_mod, "_enforce_cluster_activity_for_organize", lambda **_kwargs: True
+    )
+    monkeypatch.setattr(organize_stage_mod, "_organize_report_or_error", lambda report: report)
+    monkeypatch.setattr(
+        evidence_parsing_mod, "validate_report_references_clusters", lambda _report, _clusters: []
+    )
+
+    services = SimpleNamespace(
+        collect_triage_input=lambda _plan, _state: {},
+        detect_recurring_patterns=lambda *_args, **_kwargs: [],
+        save_plan=lambda _plan: None,
+    )
+
+    result = organize_stage_mod._validate_organize_submission(
+        args=argparse.Namespace(),
+        plan={"clusters": {}},
+        state=state,
+        stages={"observe": {}, "reflect": {}},
+        report="x" * 120,
+        attestation=None,
+        is_reuse=False,
+        services=services,
+    )
+
+    assert result == (["manual"], "x" * 120)
+    assert captured["state"] is state
+
+
+def test_confirm_organize_passes_state_to_enrichment_gate(monkeypatch) -> None:
+    captured: dict[str, object] = {}
+    state = {"issues": {"review::closed-only": {"status": "closed", "detector": "review"}}}
+
+    monkeypatch.setattr(
+        confirmations_organize_mod,
+        "ensure_stage_is_confirmable",
+        lambda _stages, stage: True,
+    )
+    monkeypatch.setattr(confirmations_organize_mod, "show_plan_summary", lambda _plan, _state: None)
+    monkeypatch.setattr(
+        confirmations_organize_mod, "_print_reflect_activity_summary", lambda _plan, _stages: None
+    )
+    monkeypatch.setattr(confirmations_organize_mod, "count_log_activity_since", lambda _plan, _ts: {})
+
+    def _capture_enriched(plan, actual_state):
+        captured["plan"] = plan
+        captured["state"] = actual_state
+        return False
+
+    monkeypatch.setattr(confirmations_organize_mod, "_require_enriched_clusters", _capture_enriched)
+    monkeypatch.setattr(
+        confirmations_organize_mod,
+        "_require_clustered_review_issues",
+        lambda _plan, _state: True,
+    )
+
+    services = SimpleNamespace(
+        command_runtime=lambda _args: SimpleNamespace(state=state),
+    )
+
+    confirmations_organize_mod.confirm_organize(
+        argparse.Namespace(),
+        {"clusters": {}},
+        {"reflect": {"timestamp": ""}},
+        None,
+        services=services,
+    )
+
+    assert captured["state"] is state
+
+
 def test_confirmation_pipeline_structures_enrich_level_results(monkeypatch) -> None:
     import desloppify.app.commands.plan.triage.validation.enrich_quality as enrich_quality_mod
 
@@ -303,6 +447,27 @@ def test_confirmation_pipeline_can_skip_stale_issue_ref_warnings(monkeypatch) ->
     assert report.warnings == []
 
 
+def test_confirmation_pipeline_threads_triage_issue_scope(monkeypatch) -> None:
+    captured: dict[str, object] = {}
+
+    def _fake_evaluate(plan, repo_root, **kwargs):
+        del plan, repo_root
+        captured.update(kwargs)
+        return confirmations_enrich_mod._ConfirmationCheckReport(failures=[], warnings=[])
+
+    monkeypatch.setattr(confirmations_enrich_mod, "evaluate_enrich_quality", _fake_evaluate)
+    monkeypatch.setattr("desloppify.base.discovery.paths.get_project_root", lambda: Path("."))
+
+    report = confirmations_enrich_mod._collect_enrich_level_confirmation_checks(
+        {"clusters": {}},
+        include_stale_issue_ref_warning=True,
+        triage_issue_ids={"review::current::issue"},
+    )
+
+    assert report.failures == []
+    assert captured["triage_issue_ids"] == {"review::current::issue"}
+
+
 def test_validate_attestation_rules() -> None:
     assert confirmations_basic_mod.validate_attestation("mentions naming", "observe", dimensions=["Naming"]) is None
     err = confirmations_basic_mod.validate_attestation(
@@ -328,7 +493,7 @@ def test_display_layout_renderers(monkeypatch, capsys) -> None:
                 "detail": {"dimension": "naming", "suggestion": "rename value"},
             }
         },
-        existing_epics=[],
+        existing_clusters=[],
         new_since_last={"review::src/a.py::id1"},
         resolved_since_last=set(),
     )
@@ -345,9 +510,10 @@ def test_display_layout_renderers(monkeypatch, capsys) -> None:
         "queue_order": ["review::src/a.py::id1"],
     }
     state = {"issues": si.open_issues}
+    snapshot = build_triage_snapshot(plan, state)
 
-    display_layout_mod.print_dashboard_header(si, stages, meta, plan)
-    display_layout_mod.print_action_guidance(stages, meta, si, plan)
+    display_layout_mod.print_dashboard_header(si, stages, meta, plan, snapshot=snapshot)
+    display_layout_mod.print_action_guidance(stages, meta, si, plan, snapshot=snapshot)
     display_layout_mod.print_prior_stage_reports(stages)
     display_layout_mod.print_issues_by_dimension(si.open_issues)
     display_layout_mod.show_plan_summary(plan, state)
@@ -440,6 +606,50 @@ def test_lifecycle_ensure_triage_started_handles_active_blocked_and_started() ->
             "injected_stage_ids": list(triage_lifecycle_mod.TRIAGE_STAGE_IDS),
         },
     )
+
+
+def test_lifecycle_ensure_triage_started_uses_plan_aware_backlog_for_workflow_only_queue() -> None:
+    saved: list[dict] = []
+    services = SimpleNamespace(
+        save_plan=lambda plan: saved.append(dict(plan)),
+        append_log_entry=lambda *_a, **_k: None,
+    )
+
+    plan = {
+        "queue_order": ["workflow::create-plan"],
+        "plan_start_scores": {"strict": 86.0},
+        "epic_triage_meta": {},
+    }
+    state = {
+        "issues": {
+            "smells::src/a.py::x": {
+                "id": "smells::src/a.py::x",
+                "detector": "smells",
+                "status": "open",
+                "file": "src/a.py",
+                "tier": 3,
+                "confidence": "high",
+                "summary": "objective issue still in state",
+                "detail": {},
+            }
+        },
+        "dimension_scores": {},
+        "subjective_assessments": {},
+    }
+
+    outcome = triage_lifecycle_mod.ensure_triage_started(
+        plan,
+        services=services,
+        state=state,
+        deps=triage_lifecycle_mod.TriageLifecycleDeps(
+            has_triage_in_queue=lambda _plan: False,
+            inject_triage_stages=lambda plan: plan.setdefault("queue_order", []).append("triage::observe"),
+            colorize=lambda text, _style: text,
+        ),
+    )
+
+    assert outcome.status == "started"
+    assert "triage::observe" in plan["queue_order"]
 
 
 def test_pipeline_context_helpers_load_prior_reports_directly() -> None:
@@ -625,7 +835,12 @@ def test_orchestrator_observe_helpers_and_dry_run(monkeypatch, tmp_path, capsys)
 
 
 def test_orchestrator_sense_dry_run(monkeypatch, tmp_path, capsys) -> None:
-    monkeypatch.setattr(orchestrator_sense_mod, "manual_clusters_with_issues", lambda _plan: ["cluster-a"])
+    monkeypatch.setattr(
+        orchestrator_sense_mod,
+        "scoped_manual_clusters_with_issues",
+        lambda _plan, _state=None: ["cluster-a"],
+    )
+    monkeypatch.setattr(orchestrator_sense_mod, "triage_scoped_plan", lambda plan, _state=None: plan)
     monkeypatch.setattr(
         orchestrator_sense_mod,
         "build_sense_check_content_prompt",
@@ -654,7 +869,12 @@ def test_orchestrator_sense_dry_run(monkeypatch, tmp_path, capsys) -> None:
 
 
 def test_orchestrator_sense_non_dry_run_merges_outputs(monkeypatch, tmp_path, capsys) -> None:
-    monkeypatch.setattr(orchestrator_sense_mod, "manual_clusters_with_issues", lambda _plan: ["cluster-a"])
+    monkeypatch.setattr(
+        orchestrator_sense_mod,
+        "scoped_manual_clusters_with_issues",
+        lambda _plan, _state=None: ["cluster-a"],
+    )
+    monkeypatch.setattr(orchestrator_sense_mod, "triage_scoped_plan", lambda plan, _state=None: plan)
     monkeypatch.setattr(
         orchestrator_sense_mod,
         "build_sense_check_content_prompt",
@@ -683,11 +903,8 @@ def test_orchestrator_sense_non_dry_run_merges_outputs(monkeypatch, tmp_path, ca
         assert validate_output_fn(output_file)
         return codex_runner_mod.TriageStageRunResult(exit_code=0)
 
-    monkeypatch.setattr(
-        orchestrator_sense_mod,
-        "run_triage_stage",
-        fake_run_triage_stage,
-    )
+    import desloppify.app.commands.plan.triage.runner.stage_runner_override as override_mod
+    monkeypatch.setattr(override_mod, "_STAGE_RUNNER_OVERRIDE", fake_run_triage_stage)
 
     def fake_run_parallel_batches(
         *,
@@ -726,11 +943,16 @@ def test_orchestrator_sense_non_dry_run_merges_outputs(monkeypatch, tmp_path, ca
     assert "content:cluster-a" in result.merged_output
     assert "structure" in result.merged_output
     out = capsys.readouterr().out
-    assert "merged 2 batch outputs" in out
+    assert "merged 3 batch outputs" in out
 
 
 def test_orchestrator_sense_non_dry_run_reports_parallel_failures(monkeypatch, tmp_path, capsys) -> None:
-    monkeypatch.setattr(orchestrator_sense_mod, "manual_clusters_with_issues", lambda _plan: ["cluster-a"])
+    monkeypatch.setattr(
+        orchestrator_sense_mod,
+        "scoped_manual_clusters_with_issues",
+        lambda _plan, _state=None: ["cluster-a"],
+    )
+    monkeypatch.setattr(orchestrator_sense_mod, "triage_scoped_plan", lambda plan, _state=None: plan)
     monkeypatch.setattr(
         orchestrator_sense_mod,
         "build_sense_check_content_prompt",
@@ -772,7 +994,12 @@ def test_orchestrator_sense_non_dry_run_reports_parallel_failures(monkeypatch, t
 
 
 def test_orchestrator_sense_apply_updates_sequences_and_reloads_plan(monkeypatch, tmp_path) -> None:
-    monkeypatch.setattr(orchestrator_sense_mod, "manual_clusters_with_issues", lambda _plan: ["cluster-a"])
+    monkeypatch.setattr(
+        orchestrator_sense_mod,
+        "scoped_manual_clusters_with_issues",
+        lambda _plan, _state=None: ["cluster-a"],
+    )
+    monkeypatch.setattr(orchestrator_sense_mod, "triage_scoped_plan", lambda plan, _state=None: plan)
 
     content_modes: list[str] = []
     structure_modes: list[str] = []
@@ -830,6 +1057,8 @@ def test_orchestrator_sense_apply_updates_sequences_and_reloads_plan(monkeypatch
             phase_order.append("content")
         if "structure" in labels:
             phase_order.append("structure")
+        if "value" in labels:
+            phase_order.append("value")
         for task in tasks.values():
             assert task().ok
         return []
@@ -851,7 +1080,13 @@ def test_orchestrator_sense_apply_updates_sequences_and_reloads_plan(monkeypatch
         "build_sense_check_structure_prompt",
         fake_structure_prompt,
     )
-    monkeypatch.setattr(orchestrator_sense_mod, "run_triage_stage", fake_run_triage_stage)
+    monkeypatch.setattr(
+        orchestrator_sense_mod,
+        "build_sense_check_value_prompt",
+        lambda **_kwargs: "value prompt",
+    )
+    import desloppify.app.commands.plan.triage.runner.stage_runner_override as override_mod
+    monkeypatch.setattr(override_mod, "_STAGE_RUNNER_OVERRIDE", fake_run_triage_stage)
     monkeypatch.setattr(orchestrator_sense_mod, "run_parallel_batches", fake_run_parallel_batches)
 
     prompts_dir = tmp_path / "prompts"
@@ -881,8 +1116,95 @@ def test_orchestrator_sense_apply_updates_sequences_and_reloads_plan(monkeypatch
     assert content_modes == ["self_record"]
     assert structure_modes == ["self_record", "self_record"]
     assert structure_versions[-1] == "after-content"
-    assert reload_calls["count"] == 1
-    assert phase_order == ["content", "structure"]
+    assert reload_calls["count"] == 2
+    assert phase_order == ["content", "structure", "value"]
+
+
+def test_orchestrator_sense_scopes_content_batches_to_active_triage(monkeypatch, tmp_path) -> None:
+    content_clusters: list[str] = []
+    structure_versions: list[dict] = []
+
+    monkeypatch.setattr(
+        orchestrator_sense_mod,
+        "scoped_manual_clusters_with_issues",
+        lambda _plan, _state=None: ["current"],
+    )
+    monkeypatch.setattr(
+        orchestrator_sense_mod,
+        "triage_scoped_plan",
+        lambda plan, _state=None: {
+            **plan,
+            "clusters": {"current": plan["clusters"]["current"]},
+        },
+    )
+
+    def fake_content_prompt(*, cluster_name, plan, **_kwargs):
+        content_clusters.append(cluster_name)
+        assert set(plan.get("clusters", {})) == {"current"}
+        return "content prompt"
+
+    def fake_structure_prompt(*, plan, **_kwargs):
+        structure_versions.append(plan)
+        assert set(plan.get("clusters", {})) == {"current"}
+        return "structure prompt"
+
+    monkeypatch.setattr(orchestrator_sense_mod, "build_sense_check_content_prompt", fake_content_prompt)
+    monkeypatch.setattr(orchestrator_sense_mod, "build_sense_check_structure_prompt", fake_structure_prompt)
+    monkeypatch.setattr(orchestrator_sense_mod, "build_sense_check_value_prompt", lambda **_kwargs: "value prompt")
+
+    def fake_run_triage_stage(
+        *,
+        prompt,
+        repo_root,
+        output_file,
+        log_file,
+        timeout_seconds,
+        validate_output_fn,
+    ):
+        del prompt, repo_root, log_file, timeout_seconds
+        output_file.write_text("ok", encoding="utf-8")
+        assert validate_output_fn(output_file)
+        return codex_runner_mod.TriageStageRunResult(exit_code=0)
+
+    import desloppify.app.commands.plan.triage.runner.stage_runner_override as override_mod
+    monkeypatch.setattr(override_mod, "_STAGE_RUNNER_OVERRIDE", fake_run_triage_stage)
+    monkeypatch.setattr(
+        orchestrator_sense_mod,
+        "run_parallel_batches",
+        lambda **kwargs: [task() for task in kwargs["tasks"].values()] and [],
+    )
+
+    prompts_dir = tmp_path / "prompts"
+    output_dir = tmp_path / "out"
+    logs_dir = tmp_path / "logs"
+    prompts_dir.mkdir()
+    output_dir.mkdir()
+    logs_dir.mkdir()
+
+    result = orchestrator_sense_mod.run_sense_check(
+        plan={
+            "clusters": {
+                "current": {"issue_ids": ["review::current::issue"], "action_steps": []},
+                "legacy": {"issue_ids": ["review::legacy::issue"], "action_steps": []},
+            }
+        },
+        state={
+            "issues": {
+                "review::current::issue": {"status": "open", "detector": "review"},
+                "review::legacy::issue": {"status": "open", "detector": "review"},
+            }
+        },
+        repo_root=tmp_path,
+        prompts_dir=prompts_dir,
+        output_dir=output_dir,
+        logs_dir=logs_dir,
+        timeout_seconds=60,
+        dry_run=False,
+    )
+
+    assert result.ok
+    assert content_clusters == ["current"]
+    assert len(structure_versions) == 1
 
 
 def test_default_sense_handler_enables_apply_update_mode(monkeypatch, tmp_path: Path) -> None:
@@ -909,6 +1231,7 @@ def test_default_sense_handler_enables_apply_update_mode(monkeypatch, tmp_path: 
         cli_command="/tmp/run_desloppify.sh",
         append_run_log=lambda _line: None,
         services=SimpleNamespace(load_plan=lambda: {"clusters": {}}),
+        state=None,
     )
     handler = orchestrator_pipeline_execution_mod.DEFAULT_STAGE_HANDLERS["sense-check"]
     assert handler.run_parallel is not None
@@ -1042,7 +1365,7 @@ def test_execute_stage_records_output_only_reflect_report(monkeypatch, tmp_path:
         ),
     )
 
-    status, result = orchestrator_pipeline_execution_mod.execute_stage(
+    result = orchestrator_pipeline_execution_mod.execute_stage(
         _make_stage_context(
             tmp_path,
             stage="reflect",
@@ -1052,8 +1375,8 @@ def test_execute_stage_records_output_only_reflect_report(monkeypatch, tmp_path:
         dependencies=orchestrator_pipeline_mod._stage_execution_dependencies(),
     )
 
-    assert status == "ready"
-    assert result == {}
+    assert result.status == "ready"
+    assert result.payload == {}
     assert captured["report"] == "Reflect analysis report with enough detail."
 
 
@@ -1077,7 +1400,7 @@ def test_execute_stage_uses_self_record_mode_for_organize(monkeypatch, tmp_path:
     monkeypatch.setattr(orchestrator_pipeline_mod, "build_stage_prompt", fake_build_stage_prompt)
     monkeypatch.setattr(orchestrator_pipeline_mod, "run_triage_stage", fake_run_triage_stage)
 
-    status, result = orchestrator_pipeline_execution_mod.execute_stage(
+    result = orchestrator_pipeline_execution_mod.execute_stage(
         _make_stage_context(
             tmp_path,
             stage="organize",
@@ -1088,11 +1411,85 @@ def test_execute_stage_uses_self_record_mode_for_organize(monkeypatch, tmp_path:
         dependencies=orchestrator_pipeline_mod._stage_execution_dependencies(),
     )
 
-    assert status == "ready"
-    assert result == {}
+    assert result.status == "ready"
+    assert result.payload == {}
     assert captured["stage"] == "organize"
     assert captured["mode"] == "self_record"
     assert captured["cli_command"] == "/tmp/run_desloppify.sh"
+
+
+def test_preflight_stage_allows_self_record_organize_before_ledger_materializes() -> None:
+    log_lines: list[str] = []
+    plan = {
+        "epic_triage_meta": {
+            "triage_stages": {
+                "reflect": {
+                    "report": '## Coverage Ledger\n- deadbeef -> cluster "state-cleanup"\n',
+                    "disposition_ledger": [
+                        {
+                            "issue_id": "review::src/a.py::deadbeef",
+                            "decision": "cluster",
+                            "target": "state-cleanup",
+                        }
+                    ],
+                }
+            }
+        },
+        "clusters": {},
+        "skipped": {},
+    }
+
+    ok, reason = orchestrator_pipeline_execution_mod.preflight_stage(
+        stage="organize",
+        prompt_mode="self_record",
+        plan=plan,
+        triage_input=SimpleNamespace(open_issues={"review::src/a.py::deadbeef": {}}),
+        dry_run=False,
+        append_run_log=log_lines.append,
+        validate_reflect_issue_accounting=lambda **_kwargs: (True, set(), [], []),
+    )
+
+    assert ok is True
+    assert reason is None
+    assert log_lines == []
+
+
+def test_preflight_stage_blocks_output_only_organize_when_ledger_unapplied() -> None:
+    log_lines: list[str] = []
+    plan = {
+        "epic_triage_meta": {
+            "triage_stages": {
+                "reflect": {
+                    "report": '## Coverage Ledger\n- deadbeef -> cluster "state-cleanup"\n',
+                    "disposition_ledger": [
+                        {
+                            "issue_id": "review::src/a.py::deadbeef",
+                            "decision": "cluster",
+                            "target": "state-cleanup",
+                        }
+                    ],
+                }
+            }
+        },
+        "clusters": {},
+        "skipped": {},
+    }
+
+    ok, reason = orchestrator_pipeline_execution_mod.preflight_stage(
+        stage="organize",
+        prompt_mode="output_only",
+        plan=plan,
+        triage_input=SimpleNamespace(open_issues={"review::src/a.py::deadbeef": {}}),
+        dry_run=False,
+        append_run_log=log_lines.append,
+        validate_reflect_issue_accounting=lambda **_kwargs: (True, set(), [], []),
+    )
+
+    assert ok is False
+    assert reason == "reflect_ledger_mismatch(count=1 types=cluster)"
+    assert log_lines == [
+        "stage-preflight-failed stage=organize reason=reflect_ledger_mismatch(count=1 types=cluster)"
+    ]
 
 
 def test_execute_stage_allows_organize_dry_run_without_persisted_reflect(
@@ -1114,7 +1511,7 @@ def test_execute_stage_allows_organize_dry_run_without_persisted_reflect(
         ),
     )
 
-    status, result = orchestrator_pipeline_execution_mod.execute_stage(
+    result = orchestrator_pipeline_execution_mod.execute_stage(
         _make_stage_context(
             tmp_path,
             stage="organize",
@@ -1135,8 +1532,8 @@ def test_execute_stage_allows_organize_dry_run_without_persisted_reflect(
         dependencies=dependencies,
     )
 
-    assert status == "dry_run"
-    assert result == {"status": "dry_run"}
+    assert result.status == "dry_run"
+    assert result.payload == {"status": "dry_run"}
 
 
 def test_execute_stage_blocks_sense_check_when_enrich_is_not_confirmed(
@@ -1156,7 +1553,7 @@ def test_execute_stage_blocks_sense_check_when_enrich_is_not_confirmed(
     )
 
     log_lines: list[str] = []
-    status, result = orchestrator_pipeline_execution_mod.execute_stage(
+    result = orchestrator_pipeline_execution_mod.execute_stage(
         _make_stage_context(
             tmp_path,
             stage="sense-check",
@@ -1178,8 +1575,8 @@ def test_execute_stage_blocks_sense_check_when_enrich_is_not_confirmed(
         dependencies=orchestrator_pipeline_mod._stage_execution_dependencies(),
     )
 
-    assert status == "failed"
-    assert result["error"] == "enrich_not_confirmed"
+    assert result.status == "failed"
+    assert result.payload["error"] == "enrich_not_confirmed"
 
 
 def test_execute_stage_blocks_organize_when_reflect_accounting_is_invalid_in_real_run(
@@ -1201,7 +1598,7 @@ def test_execute_stage_blocks_organize_when_reflect_accounting_is_invalid_in_rea
         ),
     )
 
-    status, result = orchestrator_pipeline_execution_mod.execute_stage(
+    result = orchestrator_pipeline_execution_mod.execute_stage(
         _make_stage_context(
             tmp_path,
             stage="organize",
@@ -1222,8 +1619,8 @@ def test_execute_stage_blocks_organize_when_reflect_accounting_is_invalid_in_rea
         dependencies=dependencies,
     )
 
-    assert status == "failed"
-    assert result["error"].startswith("reflect_accounting_invalid")
+    assert result.status == "failed"
+    assert result.payload["error"].startswith("reflect_accounting_invalid")
 
 
 def test_repair_reflect_report_if_needed_repairs_missing_hashes(monkeypatch, tmp_path: Path) -> None:
@@ -1322,8 +1719,8 @@ def test_pipeline_execution_helpers_cover_leaf_paths(monkeypatch, tmp_path: Path
         duplicate_ids=["review::src/b.py::facefeed"],
         build_stage_prompt_fn=lambda *_a, **_k: "base prompt",
     )
-    assert "Missing hashes: deadbeef" in prompt
-    assert "Duplicated hashes: facefeed" in prompt
+    assert "Missing tokens: deadbeef" in prompt
+    assert "Duplicated tokens: facefeed" in prompt
     assert "Previous Reflect Report" in prompt
 
     ok, reason = orchestrator_pipeline_execution_mod.preflight_stage(
@@ -1363,7 +1760,7 @@ def test_pipeline_execution_helpers_cover_leaf_paths(monkeypatch, tmp_path: Path
     context.output_dir.mkdir()
     context.logs_dir.mkdir()
 
-    status, result, handled = orchestrator_pipeline_execution_mod._execute_parallel_stage(
+    parallel_result = orchestrator_pipeline_execution_mod._execute_parallel_stage(
         context=context,
         stage="observe",
         handler=orchestrator_pipeline_execution_mod.StageHandler(
@@ -1374,7 +1771,9 @@ def test_pipeline_execution_helpers_cover_leaf_paths(monkeypatch, tmp_path: Path
             record_report=lambda report, _args, _services: report == "parallel report",
         ),
     )
-    assert (status, result, handled) == ("ready", {}, True)
+    assert parallel_result.status == "ready"
+    assert parallel_result.payload == {}
+    assert parallel_result.used_parallel is True
 
     prompt_text, stages_data = orchestrator_pipeline_execution_mod._build_subprocess_prompt(
         context=context,
@@ -1392,7 +1791,7 @@ def test_pipeline_execution_helpers_cover_leaf_paths(monkeypatch, tmp_path: Path
     assert stages_data == {"observe": {"report": "done"}}
     assert (context.prompts_dir / "observe.md").exists()
 
-    status, result, output_file, elapsed = orchestrator_pipeline_execution_mod._run_subprocess_stage(
+    subprocess_result = orchestrator_pipeline_execution_mod._run_subprocess_stage(
         context=context,
         stage="observe",
         prompt="prompt body",
@@ -1404,10 +1803,10 @@ def test_pipeline_execution_helpers_cover_leaf_paths(monkeypatch, tmp_path: Path
             validate_reflect_issue_accounting=lambda **_kwargs: (True, set(), [], []),
         ),
     )
-    assert status == "dry_run"
-    assert result == {"status": "dry_run"}
-    assert output_file is None
-    assert elapsed is None
+    assert subprocess_result.status == "dry_run"
+    assert subprocess_result.payload == {"status": "dry_run"}
+    assert subprocess_result.output_file is None
+    assert subprocess_result.elapsed_seconds is None
 
 
 def test_execute_stage_fails_when_handler_does_not_persist_stage(monkeypatch, tmp_path: Path) -> None:
@@ -1420,7 +1819,6 @@ def test_execute_stage_fails_when_handler_does_not_persist_stage(monkeypatch, tm
         "run_triage_stage",
         lambda **_kwargs: codex_runner_mod.TriageStageRunResult(exit_code=0),
     )
-    monkeypatch.setattr(orchestrator_pipeline_mod, "_read_stage_output", lambda _path: "x" * 120)
     monkeypatch.setitem(
         orchestrator_pipeline_mod._STAGE_HANDLERS,
         "reflect",
@@ -1429,7 +1827,7 @@ def test_execute_stage_fails_when_handler_does_not_persist_stage(monkeypatch, tm
 
     services = SimpleNamespace(load_plan=lambda: {"epic_triage_meta": {"triage_stages": {}}})
 
-    status, result = orchestrator_pipeline_execution_mod.execute_stage(
+    result = orchestrator_pipeline_execution_mod.execute_stage(
         _make_stage_context(
             tmp_path,
             stage="reflect",
@@ -1439,11 +1837,17 @@ def test_execute_stage_fails_when_handler_does_not_persist_stage(monkeypatch, tm
             prior_reports={"observe": "ok"},
         ),
         handlers=orchestrator_pipeline_mod._STAGE_HANDLERS,
-        dependencies=orchestrator_pipeline_mod._stage_execution_dependencies(),
+        dependencies=orchestrator_pipeline_execution_mod.StageExecutionDependencies(
+            build_stage_prompt=lambda *_a, **_k: "prompt",
+            run_triage_stage=lambda **_kwargs: codex_runner_mod.TriageStageRunResult(exit_code=0),
+            read_stage_output=lambda _path: "x" * 120,
+            analyze_reflect_issue_accounting=orchestrator_pipeline_mod._analyze_reflect_issue_accounting,
+            validate_reflect_issue_accounting=orchestrator_pipeline_mod._validate_reflect_issue_accounting,
+        ),
     )
 
-    assert status == "failed"
-    assert result["error"] == "stage_not_recorded"
+    assert result.status == "failed"
+    assert result.payload["error"] == "stage_not_recorded"
 
 
 def test_run_codex_pipeline_raises_on_stage_failure(monkeypatch, tmp_path: Path) -> None:
@@ -1457,7 +1861,7 @@ def test_run_codex_pipeline_raises_on_stage_failure(monkeypatch, tmp_path: Path)
     monkeypatch.setattr(
         orchestrator_pipeline_mod,
         "execute_stage_impl",
-        lambda *_args, **_kwargs: ("failed", {"status": "failed", "error": "boom"}),
+        lambda *_args, **_kwargs: StageExecutionResult(status="failed", payload={"status": "failed", "error": "boom"}),
     )
 
     services = SimpleNamespace(

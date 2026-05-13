@@ -7,11 +7,18 @@ from pathlib import Path
 
 from desloppify.base.output.terminal import colorize
 
-from ..helpers import cluster_issue_ids
+from ..review_coverage import cluster_issue_ids
+from .stage_policy import require_prerequisite
 
-_PATH_RE = re.compile(r"(?:[\w./-]+/)?(?:src|supabase)/[\w./-]+\.\w+")
+_PATH_RE = re.compile(r"(?:[\w./-]+/)?(?:src|supabase)/[\w./-]+\.\w+(?::\d+(?:[-:]\d+)?)?")
+_LINE_SUFFIX_RE = re.compile(r":\d+(?:[-:]\d+)?$")
 _EXT_SWAPS = {".ts": ".tsx", ".tsx": ".ts", ".js": ".jsx", ".jsx": ".js"}
 _VALID_EFFORTS = {"trivial", "small", "medium", "large"}
+
+
+def _strip_line_suffix(path_str: str) -> str:
+    """Remove trailing :N, :N-M, :N:M line-number suffixes from a path."""
+    return _LINE_SUFFIX_RE.sub("", path_str)
 
 
 def _manual_clusters_with_issues(plan: dict):
@@ -40,7 +47,8 @@ def _detail_paths(detail: str) -> list[str]:
 
 def _path_exists_or_alt_exists(repo_root: Path, path_str: str) -> bool:
     """Return whether the referenced path or a ts/js sibling exists."""
-    path = repo_root / path_str
+    cleaned = _strip_line_suffix(path_str)
+    path = repo_root / cleaned
     if path.exists():
         return True
     alt_ext = _EXT_SWAPS.get(path.suffix)
@@ -49,9 +57,7 @@ def _path_exists_or_alt_exists(repo_root: Path, path_str: str) -> bool:
 
 def _require_organize_stage_for_enrich(stages: dict) -> bool:
     """Gate: organize must be done before enrich."""
-    from .core import require_stage_prerequisite  # noqa: PLC0415
-
-    return require_stage_prerequisite(
+    return require_prerequisite(
         stages,
         flow="enrich",
         messages={
@@ -256,5 +262,6 @@ __all__ = [
     "_steps_with_bad_paths",
     "_steps_with_vague_detail",
     "_steps_without_effort",
+    "_strip_line_suffix",
     "_underspecified_steps",
 ]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -62,11 +63,13 @@ class TestQueueContextPlanResolution:
         """Default sentinel triggers load_plan()."""
         fake_plan = {"queue_order": ["f1"]}
         with patch(
-            "desloppify.engine._work_queue.context.has_living_plan",
-            return_value=True,
-        ), patch(
-            "desloppify.engine._work_queue.context.load_plan",
-            return_value=fake_plan,
+            "desloppify.engine._work_queue.context.resolve_persisted_plan_load_status",
+            return_value=SimpleNamespace(
+                plan=fake_plan,
+                degraded=False,
+                error_kind=None,
+                recovery=None,
+            ),
         ):
             ctx = queue_context(_minimal_state())
         assert ctx.plan is fake_plan
@@ -76,11 +79,13 @@ class TestQueueContextPlanResolution:
     def test_auto_load_plan_handles_failure(self):
         """When load_plan() raises, plan is None."""
         with patch(
-            "desloppify.engine._work_queue.context.has_living_plan",
-            return_value=True,
-        ), patch(
-            "desloppify.engine._work_queue.context.load_plan",
-            side_effect=OSError("no plan file"),
+            "desloppify.engine._work_queue.context.resolve_persisted_plan_load_status",
+            return_value=SimpleNamespace(
+                plan=None,
+                degraded=True,
+                error_kind="OSError",
+                recovery="fresh_start",
+            ),
         ):
             ctx = queue_context(_minimal_state())
         assert ctx.plan is None
@@ -90,8 +95,13 @@ class TestQueueContextPlanResolution:
     def test_auto_load_without_plan_file_not_degraded(self):
         """Missing living plan is not treated as degraded mode."""
         with patch(
-            "desloppify.engine._work_queue.context.has_living_plan",
-            return_value=False,
+            "desloppify.engine._work_queue.context.resolve_persisted_plan_load_status",
+            return_value=SimpleNamespace(
+                plan=None,
+                degraded=False,
+                error_kind=None,
+                recovery=None,
+            ),
         ):
             ctx = queue_context(_minimal_state())
         assert ctx.plan is None
@@ -124,14 +134,14 @@ class TestQueueContextTargetStrict:
         assert ctx.target_strict == 88.0
 
     def test_target_strict_fallback(self):
-        """Without explicit or config, falls back to 95.0."""
+        """Without explicit or config, falls back to 85.0."""
         ctx = queue_context(_minimal_state(), plan=None)
-        assert ctx.target_strict == 95.0
+        assert ctx.target_strict == 85.0
 
     def test_target_strict_fallback_no_key_in_config(self):
         """Config dict without target_strict_score key uses fallback."""
         ctx = queue_context(_minimal_state(), plan=None, config={})
-        assert ctx.target_strict == 95.0
+        assert ctx.target_strict == 85.0
 
 
 # ---------------------------------------------------------------------------
@@ -139,33 +149,32 @@ class TestQueueContextTargetStrict:
 # ---------------------------------------------------------------------------
 
 class TestQueueContextPolicy:
-    def test_policy_computed_with_resolved_params(self):
-        """Policy uses the resolved plan and target_strict."""
+    def test_snapshot_respects_resolved_plan(self):
+        """Snapshot uses the resolved plan and target_strict."""
         state = _state_with_issues(_issue("f1"))
         plan = {"skipped": {"f1": {"kind": "temporary"}}}
         ctx = queue_context(state, plan=plan, target_strict=80.0)
-        # f1 is skipped by plan, so objective_count should be 0
-        assert ctx.policy.objective_count == 0
-        assert ctx.policy.has_objective_backlog is False
+        assert ctx.snapshot.objective_in_scope_count == 0
+        assert ctx.snapshot.objective_execution_count == 0
 
-    def test_policy_counts_objective_issues(self):
-        """Policy correctly counts open objective issues."""
+    def test_snapshot_counts_objective_issues(self):
+        """Snapshot correctly counts open objective issues."""
         state = _state_with_issues(
             _issue("f1"),
             _issue("f2"),
         )
         ctx = queue_context(state, plan=None)
-        assert ctx.policy.objective_count == 2
-        assert ctx.policy.has_objective_backlog is True
+        assert ctx.snapshot.objective_in_scope_count == 2
+        assert ctx.snapshot.objective_execution_count == 2
 
-    def test_policy_excludes_subjective_detectors(self):
+    def test_snapshot_excludes_subjective_detectors(self):
         """Issues from subjective detectors don't count as objective."""
         state = _state_with_issues(
             _issue("f1", detector="unused"),
             _issue("f2", detector="review"),
         )
         ctx = queue_context(state, plan=None)
-        assert ctx.policy.objective_count == 1
+        assert ctx.snapshot.objective_in_scope_count == 1
 
 
 # ---------------------------------------------------------------------------
@@ -216,13 +225,8 @@ class TestQueueContextIntegration:
         ids = {item["id"] for item in items}
         assert "f1" in ids
 
-    def test_build_work_queue_lifecycle_filter_uses_pipeline_items(self):
-        """Lifecycle filter operates on pipeline items, not raw state.
-
-        The queue no longer computes SubjectiveVisibility policy during
-        build — lifecycle gating is done by _apply_lifecycle_filter on
-        the items that survived prior pipeline stages.
-        """
+    def test_build_work_queue_uses_snapshot_resolver(self):
+        """build_work_queue succeeds with a precomputed QueueContext snapshot."""
         from desloppify.engine._work_queue.core import (
             QueueBuildOptions,
             build_work_queue,

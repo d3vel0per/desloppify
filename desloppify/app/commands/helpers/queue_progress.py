@@ -3,25 +3,21 @@
 from __future__ import annotations
 
 import enum
-import importlib
 import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from desloppify.base.exception_sets import PLAN_LOAD_EXCEPTIONS
+from desloppify.app.commands.helpers.dynamic_loaders import load_score_update_module
 from desloppify.base.output.terminal import colorize
-from desloppify.engine.plan_queue import (
-    LIFECYCLE_PHASE_EXECUTE,
-    LIFECYCLE_PHASE_REVIEW,
-    LIFECYCLE_PHASE_SCAN,
-    LIFECYCLE_PHASE_TRIAGE,
-    LIFECYCLE_PHASE_WORKFLOW,
+from desloppify.engine._plan.refresh_lifecycle import (
+    current_lifecycle_phase,
 )
 from desloppify.engine.plan_state import load_plan
 from desloppify.state_scoring import score_snapshot
 from desloppify.engine._work_queue.core import QueueBuildOptions
+from desloppify.engine._work_queue.context import queue_context
 from desloppify.engine._work_queue.helpers import is_subjective_queue_item
-from desloppify.engine._work_queue.lifecycle import resolve_lifecycle_phase
 from desloppify.engine._work_queue.plan_order import collapse_clusters
 from desloppify.engine.planning.queue_policy import build_execution_queue
 from desloppify.app.commands.helpers.queue_progress_render import (
@@ -46,6 +42,7 @@ class QueueBreakdown:
 
     queue_total: int = 0
     plan_ordered: int = 0
+    stale_plan_ordered: int = 0
     skipped: int = 0
     subjective: int = 0
     workflow: int = 0
@@ -63,10 +60,7 @@ class QueueBreakdown:
         use ``score_display_mode()`` instead.
         """
         if self.lifecycle_phase in {
-            LIFECYCLE_PHASE_SCAN,
-            LIFECYCLE_PHASE_REVIEW,
-            LIFECYCLE_PHASE_WORKFLOW,
-            LIFECYCLE_PHASE_TRIAGE,
+            "scan", "review_initial", "review", "assessment", "workflow", "triage",
         }:
             return 0
         return max(0, self.queue_total - self.subjective - self.workflow)
@@ -103,15 +97,13 @@ def score_display_mode(
         return ScoreDisplayMode.LIVE
     if breakdown is None:
         return ScoreDisplayMode.LIVE
-    if breakdown.lifecycle_phase == LIFECYCLE_PHASE_SCAN:
+    if breakdown.queue_total == 0:
+        return ScoreDisplayMode.LIVE  # Queue fully drained — always live (#441)
+    if breakdown.lifecycle_phase == "scan":
         return ScoreDisplayMode.LIVE
-    if breakdown.lifecycle_phase == LIFECYCLE_PHASE_EXECUTE:
+    if breakdown.lifecycle_phase == "execute":
         return ScoreDisplayMode.FROZEN
-    if breakdown.lifecycle_phase in {
-        LIFECYCLE_PHASE_REVIEW,
-        LIFECYCLE_PHASE_WORKFLOW,
-        LIFECYCLE_PHASE_TRIAGE,
-    }:
+    if breakdown.lifecycle_phase in {"review_initial", "review", "assessment", "workflow", "triage"}:
         return ScoreDisplayMode.PHASE_TRANSITION
     if breakdown.objective_actionable > 0:
         return ScoreDisplayMode.FROZEN
@@ -146,7 +138,15 @@ def plan_aware_queue_breakdown(
 
     # Collapse clusters for display-level counting
     items = result.get("items", [])
-    lifecycle_phase = resolve_lifecycle_phase(items, plan=effective_plan)
+    snapshot = (
+        context.snapshot
+        if context is not None
+        else queue_context(state, plan=effective_plan).snapshot
+    )
+    # Always use the snapshot-derived display phase (short names: review,
+    # assessment, workflow, triage, execute, scan).  Persisted mode is now
+    # only "plan"/"execute" and is not useful for display gating.
+    lifecycle_phase = snapshot.phase
     if effective_plan and not effective_plan.get("active_cluster"):
         items = collapse_clusters(items, effective_plan)
 
@@ -165,13 +165,27 @@ def plan_aware_queue_breakdown(
 
     # Plan-derived counts
     plan_ordered = 0
+    stale_plan_ordered = 0
     skipped = 0
     if effective_plan:
         skipped = len(effective_plan.get("skipped", {}))
-        # plan_ordered = items that are in queue_order minus skipped
+        # plan_ordered = live queue_order items that still exist in the current
+        # snapshot; stale_plan_ordered captures dead queue_order entries so the
+        # summary does not imply they are still blocking the live queue.
         queue_order = effective_plan.get("queue_order", [])
         skipped_ids = set(effective_plan.get("skipped", {}).keys())
-        plan_ordered = sum(1 for fid in queue_order if fid not in skipped_ids)
+        current_item_ids = _snapshot_item_ids(snapshot)
+        if current_item_ids is None:
+            plan_ordered = sum(1 for fid in queue_order if fid not in skipped_ids)
+        else:
+            plan_ordered = sum(
+                1 for fid in queue_order
+                if fid not in skipped_ids and fid in current_item_ids
+            )
+            stale_plan_ordered = sum(
+                1 for fid in queue_order
+                if fid not in skipped_ids and fid not in current_item_ids
+            )
 
     # Focus cluster info
     focus_cluster = None
@@ -187,7 +201,7 @@ def plan_aware_queue_breakdown(
             cluster_member_ids = set(cluster_data.get("issue_ids", []))
             open_issues = {
                 fid
-                for fid, f in state.get("issues", {}).items()
+                for fid, f in (state.get("work_items") or state.get("issues", {})).items()
                 if f.get("status") == "open"
             }
             focus_cluster_count = len(cluster_member_ids & open_issues)
@@ -195,6 +209,7 @@ def plan_aware_queue_breakdown(
     return QueueBreakdown(
         queue_total=queue_total,
         plan_ordered=plan_ordered,
+        stale_plan_ordered=stale_plan_ordered,
         skipped=skipped,
         subjective=subjective,
         workflow=workflow,
@@ -203,6 +218,40 @@ def plan_aware_queue_breakdown(
         focus_cluster_count=focus_cluster_count,
         focus_cluster_total=focus_cluster_total,
     )
+
+
+def _snapshot_item_ids(snapshot: object) -> set[str] | None:
+    """Return all live queue item IDs represented by a snapshot.
+
+    When tests stub ``snapshot`` with only a ``phase`` attribute, return
+    ``None`` so callers can fall back to legacy plan_ordered counting.
+    """
+    partition_names = (
+        "execution_items",
+        "backlog_items",
+        "all_objective_items",
+        "all_initial_review_items",
+        "all_postflight_assessment_items",
+        "all_postflight_review_items",
+        "all_scan_items",
+        "all_postflight_workflow_items",
+        "all_postflight_triage_items",
+    )
+    item_ids: set[str] = set()
+    saw_partition = False
+    for name in partition_names:
+        items = getattr(snapshot, name, None)
+        if items is None:
+            continue
+        saw_partition = True
+        for item in items:
+            if isinstance(item, dict):
+                item_id = item.get("id")
+                if isinstance(item_id, str) and item_id:
+                    item_ids.add(item_id)
+    if not saw_partition:
+        return None
+    return item_ids
 
 
 def get_plan_start_strict(plan: dict | None) -> float | None:
@@ -283,9 +332,7 @@ def print_execution_or_reveal(
         return
 
     # LIVE or PHASE_TRANSITION: show current scores
-    score_update_mod = importlib.import_module(
-        "desloppify.app.commands.helpers.score_update"
-    )
+    score_update_mod = load_score_update_module()
     score_update_mod.print_score_update(state, prev)
 
     if mode is ScoreDisplayMode.PHASE_TRANSITION:

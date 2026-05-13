@@ -146,11 +146,14 @@ def test_collect_and_reconcile_results_marks_failure_modes(tmp_path: Path) -> No
     output_files = {0: out0, 1: tmp_path / "out1.json", 2: tmp_path / "out2.json"}
     batch_status: dict[str, dict[str, object]] = {}
     batch_results, successful, failures, failure_set = results_mod.collect_and_reconcile_results(
-        collect_batch_results_fn=lambda **_kwargs: ([{"ok": True}], [1, 2]),
-        selected_indexes=[0, 1, 2],
+        collect_batch_results_fn=lambda _request: ([{"ok": True}], [1, 2]),
+        request=orchestrator_mod.review_batches_mod.CollectBatchResultsRequest(
+            selected_indexes=[0, 1, 2],
+            failures=[1],
+            output_files=output_files,
+            allowed_dims={"design_coherence"},
+        ),
         execution_failures=[1],
-        output_files=output_files,
-        packet={"dimensions": ["design_coherence"]},
         batch_positions={0: 1, 1: 2, 2: 3},
         batch_status=batch_status,
     )
@@ -390,12 +393,13 @@ def test_do_import_run_recollects_batches_from_selected_indexes(tmp_path: Path, 
     )
 
     assert len(collect_calls) == 1
-    assert collect_calls[0]["selected_indexes"] == [0, 1]
+    assert collect_calls[0]["request"].selected_indexes == [0, 1]
 
 
 def test_try_load_prepared_packet_accepts_matching_contract(tmp_path: Path, monkeypatch) -> None:
     expected_contract = {
         "path": "/repo",
+        "state_path": "/repo/.desloppify/state.json",
         "dimensions": [],
         "retrospective": False,
         "retrospective_max_issues": 30,
@@ -423,6 +427,7 @@ def test_try_load_prepared_packet_accepts_matching_contract(tmp_path: Path, monk
 def test_try_load_prepared_packet_rejects_contract_mismatch(tmp_path: Path, monkeypatch) -> None:
     expected_contract = {
         "path": "/repo/new",
+        "state_path": "/repo/.desloppify/state.json",
         "dimensions": [],
         "retrospective": False,
         "retrospective_max_issues": 30,
@@ -448,3 +453,70 @@ def test_try_load_prepared_packet_rejects_contract_mismatch(tmp_path: Path, monk
     )
     assert packet is None
     assert mismatch == "contract field 'path' differs"
+
+
+def test_try_load_prepared_packet_rejects_state_scope_mismatch(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    expected_contract = {
+        "path": "/repo",
+        "state_path": "/repo/.desloppify/state-a.json",
+        "dimensions": [],
+        "retrospective": False,
+        "retrospective_max_issues": 30,
+        "retrospective_max_batch_items": 20,
+        "config_hash": "abc",
+    }
+    query_path = tmp_path / "query.json"
+    query_path.write_text(
+        json.dumps(
+            {
+                "investigation_batches": [{"name": "mid_level_elegance"}],
+                "prepared_packet_contract": {
+                    **expected_contract,
+                    "state_path": "/repo/.desloppify/state-b.json",
+                },
+            }
+        )
+    )
+    monkeypatch.setattr(orchestrator_mod, "query_file_path", lambda: query_path)
+
+    packet, mismatch = orchestrator_mod._try_load_prepared_packet(
+        expected_contract=expected_contract
+    )
+
+    assert packet is None
+    assert mismatch == "contract field 'state_path' differs"
+
+
+def test_build_batch_run_deps_selects_opencode_runner(tmp_path: Path) -> None:
+    deps = orchestrator_mod._build_batch_run_deps(
+        args=SimpleNamespace(runner="opencode"),
+        policy=SimpleNamespace(
+            batch_timeout_seconds=60,
+            heartbeat_seconds=1.0,
+            stall_kill_seconds=30,
+            batch_max_retries=1,
+            batch_retry_backoff_seconds=0.5,
+        ),
+        project_root=tmp_path,
+    )
+
+    assert deps.run_batch_fn.func is orchestrator_mod.run_opencode_batch
+
+
+def test_build_batch_run_deps_keeps_codex_runner_default(tmp_path: Path) -> None:
+    deps = orchestrator_mod._build_batch_run_deps(
+        args=SimpleNamespace(runner="codex"),
+        policy=SimpleNamespace(
+            batch_timeout_seconds=60,
+            heartbeat_seconds=1.0,
+            stall_kill_seconds=30,
+            batch_max_retries=1,
+            batch_retry_backoff_seconds=0.5,
+        ),
+        project_root=tmp_path,
+    )
+
+    assert deps.run_batch_fn.func is orchestrator_mod.run_codex_batch

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from desloppify.engine._plan.reconcile import reconcile_plan_after_scan
+from desloppify.engine._plan.scan_issue_reconcile import reconcile_plan_after_scan
 from desloppify.engine._plan.schema import empty_plan
 from desloppify.engine._plan.sync.dimensions import sync_subjective_dimensions
 
@@ -39,8 +39,10 @@ def _state_with_stale_dimensions(*dim_keys: str, score: float = 50.0) -> dict:
             "refresh_reason": "mechanical_issues_changed",
             "stale_since": "2025-01-01T00:00:00+00:00",
         }
+    work_items: dict[str, dict] = {}
     return {
-        "issues": {},
+        "work_items": work_items,
+        "issues": work_items,
         "scan_count": 5,
         "dimension_scores": dim_scores,
         "subjective_assessments": assessments,
@@ -69,8 +71,10 @@ def _state_with_unscored_dimensions(*dim_keys: str) -> dict:
             "source": "scan_reset_subjective",
             "placeholder": True,
         }
+    work_items: dict[str, dict] = {}
     return {
-        "issues": {},
+        "work_items": work_items,
+        "issues": work_items,
         "scan_count": 1,
         "dimension_scores": dim_scores,
         "subjective_assessments": assessments,
@@ -98,8 +102,10 @@ def _state_with_under_target_dimensions(*dim_keys: str, score: float = 50.0) -> 
             "score": score,
             "needs_review_refresh": False,
         }
+    work_items: dict[str, dict] = {}
     return {
-        "issues": {},
+        "work_items": work_items,
+        "issues": work_items,
         "scan_count": 5,
         "dimension_scores": dim_scores,
         "subjective_assessments": assessments,
@@ -206,7 +212,8 @@ def test_unscored_sync_does_not_prune_stale_ids():
 
 def test_unscored_no_injection_when_no_dimension_scores():
     plan = _plan_with_queue()
-    state = {"issues": {}, "scan_count": 1}
+    work_items: dict[str, dict] = {}
+    state = {"work_items": work_items, "issues": work_items, "scan_count": 1}
 
     result = sync_subjective_dimensions(plan, state)
     assert result.injected == []
@@ -263,65 +270,110 @@ def test_injects_when_queue_empty():
     assert result.changes == 2
 
 
-def test_no_injection_when_queue_has_real_items():
+def test_stale_always_injected_with_objective_backlog():
     plan = _plan_with_queue("some_issue::file.py::abc123")
     state = _state_with_stale_dimensions("design_coherence")
     # Add an actual open objective issue to state (source of truth)
-    state["issues"]["some_issue::file.py::abc123"] = {
+    state["work_items"]["some_issue::file.py::abc123"] = {
         "id": "some_issue::file.py::abc123",
         "status": "open",
         "detector": "smells",
     }
 
     result = sync_subjective_dimensions(plan, state)
-    assert result.injected == []
-    assert "subjective::design_coherence" not in plan["queue_order"]
+    assert result.injected == ["subjective::design_coherence"]
+    assert plan["queue_order"] == [
+        "subjective::design_coherence",
+        "some_issue::file.py::abc123",
+    ]
 
 
-def test_stale_ids_evicted_when_objective_backlog_exists():
-    """Stale IDs should be removed from queue_order when objective work exists."""
+def test_stale_ids_not_evicted_when_objective_backlog_exists():
+    """Stale IDs remain in queue_order ahead of objective work."""
     plan = _plan_with_queue(
         "subjective::design_coherence",
         "subjective::error_consistency",
         "some_issue::file.py::abc123",
     )
     state = _state_with_stale_dimensions("design_coherence", "error_consistency")
-    state["issues"]["some_issue::file.py::abc123"] = {
+    state["work_items"]["some_issue::file.py::abc123"] = {
         "id": "some_issue::file.py::abc123",
         "status": "open",
         "detector": "smells",
     }
 
     result = sync_subjective_dimensions(plan, state)
-    # Stale IDs are evicted while objective backlog exists
-    assert "subjective::design_coherence" in result.pruned
-    assert "subjective::error_consistency" in result.pruned
-    assert "subjective::design_coherence" not in plan["queue_order"]
-    assert "subjective::error_consistency" not in plan["queue_order"]
-    # No new injection either (objective backlog blocks new injections)
+    assert result.pruned == []
     assert result.injected == []
+    assert plan["queue_order"] == [
+        "subjective::design_coherence",
+        "subjective::error_consistency",
+        "some_issue::file.py::abc123",
+    ]
 
 
-def test_stale_ids_inject_when_backlog_clears():
-    """Stale IDs inject when objective backlog clears."""
+def test_stale_not_deferred_even_mid_cycle():
+    """Stale IDs remain present even when the cycle is mid-flight."""
     plan = _plan_with_queue("some_issue::file.py::abc123")
+    plan["plan_start_scores"] = {"strict": 50.0}
     state = _state_with_stale_dimensions("design_coherence")
-    state["issues"]["some_issue::file.py::abc123"] = {
+    state["work_items"]["some_issue::file.py::abc123"] = {
         "id": "some_issue::file.py::abc123",
         "status": "open",
         "detector": "smells",
     }
 
-    # Mid-cycle: no injection
     r1 = sync_subjective_dimensions(plan, state)
-    assert r1.injected == []
+    assert r1.injected == ["subjective::design_coherence"]
+    assert plan["queue_order"] == [
+        "subjective::design_coherence",
+        "some_issue::file.py::abc123",
+    ]
 
-    # Objective backlog clears
-    state["issues"]["some_issue::file.py::abc123"]["status"] = "done"
 
-    r2 = sync_subjective_dimensions(plan, state)
-    assert "subjective::design_coherence" in r2.injected
-    assert "subjective::design_coherence" in plan["queue_order"]
+def test_stale_positioned_before_objective() -> None:
+    plan = _plan_with_queue(
+        "workflow::communicate-score",
+        "triage::observe",
+        "some_issue::file.py::abc123",
+    )
+    state = _state_with_stale_dimensions("design_coherence")
+    state["work_items"]["some_issue::file.py::abc123"] = {
+        "id": "some_issue::file.py::abc123",
+        "status": "open",
+        "detector": "smells",
+    }
+
+    sync_subjective_dimensions(plan, state)
+
+    assert plan["queue_order"] == [
+        "workflow::communicate-score",
+        "triage::observe",
+        "subjective::design_coherence",
+        "some_issue::file.py::abc123",
+    ]
+
+
+def test_stale_repositioned_when_behind_objective() -> None:
+    plan = _plan_with_queue(
+        "some_issue::file.py::abc123",
+        "subjective::design_coherence",
+    )
+    state = _state_with_stale_dimensions("design_coherence")
+    state["work_items"]["some_issue::file.py::abc123"] = {
+        "id": "some_issue::file.py::abc123",
+        "status": "open",
+        "detector": "smells",
+    }
+
+    result = sync_subjective_dimensions(plan, state)
+
+    assert result.injected == []
+    assert result.pruned == []
+    assert plan["queue_order"] == [
+        "subjective::design_coherence",
+        "some_issue::file.py::abc123",
+    ]
 
 
 def test_no_injection_when_no_stale_or_under_target_dimensions():
@@ -378,27 +430,33 @@ def test_prune_does_not_touch_real_issue_ids():
 # ---------------------------------------------------------------------------
 
 def test_full_lifecycle():
-    plan = _plan_with_queue()
+    plan = _plan_with_queue("some_issue::file.py::abc123")
+    plan["plan_start_scores"] = {"strict": 50.0}
     state = _state_with_stale_dimensions("design_coherence", "error_consistency")
+    state["work_items"]["some_issue::file.py::abc123"] = {
+        "id": "some_issue::file.py::abc123",
+        "status": "open",
+        "detector": "smells",
+    }
 
-    # 1. Empty queue, stale dims → inject both
+    # 1. Mid-cycle objective backlog does not block stale dims.
     r1 = sync_subjective_dimensions(plan, state)
     assert len(r1.injected) == 2
     assert plan["queue_order"] == [
         "subjective::design_coherence",
         "subjective::error_consistency",
+        "some_issue::file.py::abc123",
     ]
 
-    # 2. User refreshes design_coherence (no longer stale, but still under target)
+    # 2. One dimension refreshes: it now follows under-target deferral rules.
     state["subjective_assessments"]["design_coherence"]["needs_review_refresh"] = False
 
     r2 = sync_subjective_dimensions(plan, state)
-    # Not pruned: still under target (score=50)
-    assert r2.pruned == []
-    assert "subjective::design_coherence" in plan["queue_order"]
+    assert r2.pruned == ["subjective::design_coherence"]
+    assert "subjective::design_coherence" not in plan["queue_order"]
     assert "subjective::error_consistency" in plan["queue_order"]
 
-    # 3. User raises both scores above target → queue empties
+    # 3. Raising both above target clears subjective entries but leaves objective work.
     state["subjective_assessments"]["error_consistency"]["needs_review_refresh"] = False
     for key in ("design_coherence", "error_consistency"):
         state["dimension_scores"][key]["score"] = 100.0
@@ -406,11 +464,11 @@ def test_full_lifecycle():
         state["subjective_assessments"][key]["score"] = 100.0
 
     r3 = sync_subjective_dimensions(plan, state)
-    assert len(r3.pruned) == 2
-    assert plan["queue_order"] == []
+    assert r3.pruned == ["subjective::error_consistency"]
+    assert plan["queue_order"] == ["some_issue::file.py::abc123"]
     assert r3.injected == []
 
-    # 4. New mechanical change makes design_coherence stale again
+    # 4. A new mechanical change makes one dimension stale again.
     state["dimension_scores"]["design_coherence"]["score"] = 50.0
     state["dimension_scores"]["design_coherence"]["strict"] = 50.0
     state["subjective_assessments"]["design_coherence"]["score"] = 50.0
@@ -418,7 +476,10 @@ def test_full_lifecycle():
 
     r4 = sync_subjective_dimensions(plan, state)
     assert r4.injected == ["subjective::design_coherence"]
-    assert plan["queue_order"] == ["subjective::design_coherence"]
+    assert plan["queue_order"] == [
+        "subjective::design_coherence",
+        "some_issue::file.py::abc123",
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -579,7 +640,7 @@ def test_under_target_evicted_mid_cycle_with_objective_backlog():
         stale=[],
         under_target=["naming_quality"],
     )
-    state["issues"]["some_issue::file.py::abc123"] = {
+    state["work_items"]["some_issue::file.py::abc123"] = {
         "id": "some_issue::file.py::abc123",
         "status": "open",
         "detector": "smells",
@@ -597,12 +658,13 @@ def test_under_target_evicted_mid_cycle_with_objective_backlog():
 def test_under_target_reinjected_after_objective_backlog_clears():
     """Under-target IDs evicted mid-cycle must reappear when objective backlog clears."""
     plan = _plan_with_queue("some_issue::file.py::abc123")
+    plan["plan_start_scores"] = {"strict": 50.0}
     state = _state_with_mixed_dimensions(
         unscored=[],
         stale=[],
         under_target=["naming_quality", "error_handling"],
     )
-    state["issues"]["some_issue::file.py::abc123"] = {
+    state["work_items"]["some_issue::file.py::abc123"] = {
         "id": "some_issue::file.py::abc123",
         "status": "open",
         "detector": "smells",
@@ -614,7 +676,7 @@ def test_under_target_reinjected_after_objective_backlog_clears():
     assert "subjective::naming_quality" not in plan["queue_order"]
 
     # Step 2: objective backlog clears
-    state["issues"]["some_issue::file.py::abc123"]["status"] = "done"
+    state["work_items"]["some_issue::file.py::abc123"]["status"] = "done"
 
     # Step 3: under_target IDs injected
     r2 = sync_subjective_dimensions(plan, state)
@@ -634,7 +696,7 @@ def test_escalation_mid_cycle_reinserts_evicted_ids():
     plan = _plan_with_queue("some_issue::file.py::abc123")
     plan["plan_start_scores"] = {"strict": 50.0}  # mid-cycle
     state = _state_with_under_target_dimensions("naming_quality")
-    state["issues"] = {
+    state["work_items"] = {
         "some_issue::file.py::abc123": {
             "id": "some_issue::file.py::abc123",
             "status": "open",

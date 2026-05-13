@@ -14,19 +14,24 @@ from .shared import (
     finalize_stage_confirmation,
 )
 from ..display.dashboard import show_plan_summary
-from ..helpers import (
+from ..completion_flow import count_log_activity_since
+from ..review_coverage import (
     cluster_issue_ids,
-    count_log_activity_since,
     open_review_ids_from_state,
     triage_coverage,
 )
 from ..services import TriageServices, default_triage_services
+from ..validation.enrich_checks import (
+    _cluster_file_overlaps,
+    _clusters_with_directory_scatter,
+    _clusters_with_high_step_ratio,
+)
 
 
-def _require_enriched_clusters(plan: dict) -> bool:
+def _require_enriched_clusters(plan: dict, state: dict | None = None) -> bool:
     from ..stages.helpers import unenriched_clusters  # noqa: PLC0415
 
-    gaps = unenriched_clusters(plan)
+    gaps = unenriched_clusters(plan, state)
     if not gaps:
         return True
     print(colorize(f"\n  Cannot confirm: {len(gaps)} cluster(s) still need enrichment.", "red"))
@@ -67,12 +72,6 @@ def _print_reflect_activity_summary(plan: dict, stages: dict) -> None:
 
 
 def _print_cluster_shape_warnings(plan: dict) -> None:
-    from ..validation.core import (  # noqa: PLC0415
-        _cluster_file_overlaps,
-        _clusters_with_directory_scatter,
-        _clusters_with_high_step_ratio,
-    )
-
     scattered = _clusters_with_directory_scatter(plan)
     if scattered:
         print(colorize(f"\n  Warning: {len(scattered)} cluster(s) span many unrelated directories:", "yellow"))
@@ -159,7 +158,7 @@ def confirm_organize(
     organize_clusters = [
         name for name in plan.get("clusters", {}) if not plan["clusters"][name].get("auto")
     ]
-    if not _require_enriched_clusters(plan):
+    if not _require_enriched_clusters(plan, state):
         return
     if not _require_clustered_review_issues(plan, state):
         return

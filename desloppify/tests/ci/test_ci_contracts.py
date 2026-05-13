@@ -13,7 +13,7 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 CI_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 INTEGRATION_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "integration.yml"
 PUBLISH_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "python-publish.yml"
-CI_PLAN = REPO_ROOT / "docs" / "ci_plan.md"
+CI_PLAN = REPO_ROOT / "dev" / "ci_plan.md"
 MAKEFILE = REPO_ROOT / "Makefile"
 README = REPO_ROOT / "README.md"
 PYPROJECT = REPO_ROOT / "pyproject.toml"
@@ -93,14 +93,11 @@ def test_integration_workflow_uses_deterministic_roslyn_path() -> None:
 def test_publish_workflow_keeps_release_safety_gates() -> None:
     wf = _load_yaml(PUBLISH_WORKFLOW)
     on_block = _on_block(wf)
-    assert on_block.get("release", {}).get("types") == ["published"]
-    assert on_block.get("push", {}).get("tags") == ["v*"]
-    assert "workflow_dispatch" in on_block
     assert on_block.get("push", {}).get("branches") == ["main"]
+    assert "workflow_dispatch" in on_block
 
     publish_job = wf["jobs"]["publish"]
     names = _step_names(publish_job)
-    assert "Validate tag matches package version" in names
     assert "Check if version exists on PyPI" in names
     assert "Run packaging smoke gate" in names
     assert "Publish to PyPI" in names
@@ -129,7 +126,7 @@ def test_ci_contracts_target_includes_phase_order_invariant() -> None:
     text = MAKEFILE.read_text()
     assert (
         'pytest -q desloppify/tests/commands/test_lifecycle_transitions.py '
-        '-k "subjective_then_score_then_triage"'
+        '-k "assessment_then_score_when_no_review_followup"'
     ) in text
 
 

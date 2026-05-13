@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-import subprocess
+import shutil
+import subprocess  # nosec B404
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -18,14 +19,17 @@ if TYPE_CHECKING:
 def _resolve_fixer_results(
     state: dict, results: list[dict], detector: str, fixer_name: str
 ) -> list[str]:
+    work_items = state.get("work_items") or state.get("issues", {})
+    state["work_items"] = work_items
+    state["issues"] = work_items
     resolved_ids = []
     for result in results:
         result_file = rel(result["file"])
-        for symbol in result["removed"]:
+        for symbol in result.get("removed", []):
             issue_id = f"{detector}::{result_file}::{symbol}"
-            if issue_id in state["issues"] and state["issues"][issue_id]["status"] == "open":
-                state["issues"][issue_id]["status"] = "fixed"
-                state["issues"][issue_id]["note"] = (
+            if issue_id in work_items and work_items[issue_id]["status"] == "open":
+                work_items[issue_id]["status"] = "fixed"
+                work_items[issue_id]["note"] = (
                     f"auto-fixed by desloppify autofix {fixer_name}"
                 )
                 resolved_ids.append(issue_id)
@@ -34,12 +38,15 @@ def _resolve_fixer_results(
 
 def _warn_uncommitted_changes() -> None:
     try:
+        git_path = shutil.which("git")
+        if not git_path:
+            return
         result = subprocess.run(
-            ["git", "status", "--porcelain"],
+            [git_path, "status", "--porcelain"],
             capture_output=True,
             text=True,
             timeout=5,
-        )
+        )  # nosec B603
         if result.stdout.strip():
             print(colorize("\n  ⚠ You have uncommitted changes. Consider running:", "yellow"))
             print(
@@ -84,8 +91,8 @@ def _cascade_unused_import_cleanup(
         print(colorize("  Cascade: no orphaned imports found", "dim"))
         return
 
-    removed_count = sum(len(result["removed"]) for result in results)
-    removed_lines = sum(result["lines_removed"] for result in results)
+    removed_count = sum(len(result["removed"]) if "removed" in result else 1 for result in results)
+    removed_lines = sum(result.get("lines_removed", 0) for result in results)
     print(
         colorize(
             f"  Cascade: removed {removed_count} now-orphaned imports "

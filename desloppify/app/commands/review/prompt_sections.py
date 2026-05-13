@@ -3,10 +3,26 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TypedDict
 
 from desloppify.intelligence.review.feedback_contract import (
     max_batch_issues_for_dimension_count,
 )
+
+
+class PromptBatchPayload(TypedDict, total=False):
+    """Typed packet batch contract used by prompt rendering."""
+
+    name: str
+    dimensions: list[str]
+    why: str
+    persona: str
+    dimension_prompts: dict[str, dict[str, object]]
+    judgment_finding_counts: dict[str, object]
+    mechanical_finding_counts: dict[str, object]
+    concern_signals: list[dict[str, object]]
+    historical_issue_focus: dict[str, object]
+    subjective_defer_meta: dict[str, dict[str, object]]
 
 
 @dataclass(frozen=True)
@@ -14,9 +30,9 @@ class PromptBatchContext:
     name: str
     dimensions: tuple[str, ...]
     rationale: str
-    seed_files: tuple[str, ...]
     issues_cap: int
     dimension_prompts: dict[str, dict[str, object]]
+    persona: str
 
     @property
     def dimension_set(self) -> set[str]:
@@ -26,10 +42,6 @@ class PromptBatchContext:
     def dimensions_text(self) -> str:
         return ", ".join(self.dimensions) if self.dimensions else "(none)"
 
-    @property
-    def seed_files_text(self) -> str:
-        return "\n".join(f"- {path}" for path in self.seed_files) if self.seed_files else "- (none)"
-
 
 def coerce_string_list(raw: object) -> tuple[str, ...]:
     if not isinstance(raw, list | tuple):
@@ -37,19 +49,19 @@ def coerce_string_list(raw: object) -> tuple[str, ...]:
     return tuple(str(item) for item in raw if isinstance(item, str) and item)
 
 
-def build_batch_context(batch: dict[str, object], batch_index: int) -> PromptBatchContext:
+def build_batch_context(batch: PromptBatchPayload, batch_index: int) -> PromptBatchContext:
     dimensions = coerce_string_list(batch.get("dimensions", []))
     return PromptBatchContext(
         name=str(batch.get("name", f"Batch {batch_index + 1}")),
         dimensions=dimensions,
         rationale=str(batch.get("why", "")).strip(),
-        seed_files=coerce_string_list(batch.get("files_to_read", [])),
         issues_cap=max_batch_issues_for_dimension_count(len(dimensions)),
         dimension_prompts=batch_dimension_prompts(batch),
+        persona=str(batch.get("persona", "")).strip(),
     )
 
 
-def batch_dimension_prompts(batch: dict[str, object]) -> dict[str, dict[str, object]]:
+def batch_dimension_prompts(batch: PromptBatchPayload) -> dict[str, dict[str, object]]:
     raw_prompts = batch.get("dimension_prompts")
     if not isinstance(raw_prompts, dict):
         return {}
@@ -105,7 +117,16 @@ def render_scan_evidence_focus(dim_set: set[str]) -> str:
     )
 
 
-def render_historical_focus(batch: dict[str, object]) -> str:
+_HISTORICAL_STATUS_GROUPS = (
+    ("open", "Still open"),
+    ("deferred", "Deferred"),
+    ("triaged_out", "Triaged out"),
+)
+_HISTORICAL_RESOLVED_GROUP = "Resolved"
+_HISTORICAL_RESOLVED_STATUSES = {"fixed", "wontfix", "false_positive", "auto_resolved"}
+
+
+def render_historical_focus(batch: PromptBatchPayload) -> str:
     focus = batch.get("historical_issue_focus")
     if not isinstance(focus, dict):
         return ""
@@ -123,27 +144,81 @@ def render_historical_focus(batch: dict[str, object]) -> str:
     if selected_count <= 0 or not issues:
         return ""
 
-    lines: list[str] = []
-    lines.append(
-        "Previously flagged issues — navigation aid, not scoring evidence:"
-    )
-    lines.append(
-        "Check whether each issue still exists in the current code. Do not re-report"
-        " issues that have been fixed or marked wontfix — focus on what remains or"
-        " what is new. If several past issues share a root cause, call that out."
-    )
+    lines: list[str] = [
+        "Previously flagged issues — navigation aid, not scoring evidence:",
+        "Check whether open issues still exist. Do not re-report resolved or deferred items.",
+        "If several past issues share a root cause, call that out.",
+    ]
 
+    # Group issues by status category
+    grouped: dict[str, list[dict]] = {}
     for entry in issues:
         if not isinstance(entry, dict):
             continue
+        status = str(entry.get("status", "open")).strip()
+        grouped.setdefault(status, []).append(entry)
+
+    def _render_entry(entry: dict) -> str:
         status = str(entry.get("status", "")).strip()
         summary = str(entry.get("summary", "")).strip()
         note = str(entry.get("note", "")).strip()
-
-        line = f"  - [{status}] {summary}"
+        prefix = f"[{status}] " if status else ""
+        line = f"    - {prefix}{summary}"
         if note:
             line += f" (note: {note})"
-        lines.append(line)
+        return line
+
+    # Render active groups first (open, deferred, triaged_out)
+    for status_key, group_label in _HISTORICAL_STATUS_GROUPS:
+        group = grouped.pop(status_key, [])
+        if group:
+            lines.append(f"\n  {group_label} ({len(group)}):")
+            lines.extend(_render_entry(e) for e in group)
+
+    # Render resolved group (all remaining resolved statuses)
+    resolved: list[dict] = []
+    for status_key in list(grouped):
+        if status_key in _HISTORICAL_RESOLVED_STATUSES:
+            resolved.extend(grouped.pop(status_key))
+    if resolved:
+        lines.append(f"\n  {_HISTORICAL_RESOLVED_GROUP} ({len(resolved)}):")
+        lines.extend(_render_entry(e) for e in resolved)
+
+    # Any unknown statuses
+    for status_key, group in grouped.items():
+        if group:
+            lines.append(f"\n  {status_key} ({len(group)}):")
+            lines.extend(_render_entry(e) for e in group)
+
+    lines.append("")
+    lines.append("Explore past review issues:")
+    lines.append("  desloppify show review --no-budget              # all open review issues")
+    lines.append("  desloppify show review --status deferred         # deferred issues")
+
+    return "\n".join(lines) + "\n\n"
+
+
+def render_dimension_deferral_context(batch: PromptBatchPayload) -> str:
+    """Render deferral context for dimensions that were deferred for multiple cycles."""
+    defer_meta = batch.get("subjective_defer_meta")
+    if not isinstance(defer_meta, dict) or not defer_meta:
+        return ""
+
+    lines: list[str] = []
+    for dim, meta in defer_meta.items():
+        if not isinstance(meta, dict):
+            continue
+        cycles = meta.get("deferred_cycles", 0)
+        if not isinstance(cycles, int) or cycles < 1:
+            continue
+        lines.append(
+            f"Note: {dim} was deferred for {cycles} scan cycle(s) while objective issues took priority."
+        )
+        lines.append(
+            "Previous assessment may be stale — calibrate accordingly."
+        )
+    if not lines:
+        return ""
     return "\n".join(lines) + "\n\n"
 
 
@@ -201,7 +276,7 @@ def _build_concern_summary(valid_signals: list[dict[str, object]]) -> list[str]:
     return lines
 
 
-def render_mechanical_concern_signals(batch: dict[str, object]) -> str:
+def render_mechanical_concern_signals(batch: PromptBatchPayload) -> str:
     """Render mechanically-generated concern hypotheses for this batch."""
     signals = batch.get("concern_signals")
     if not isinstance(signals, list) or not signals:
@@ -239,19 +314,27 @@ def render_mechanical_concern_signals(batch: dict[str, object]) -> str:
     return "\n".join(lines) + "\n\n"
 
 
-def render_findings_exploration_section(batch: dict[str, object]) -> str:
+def _coerce_finding_counts(raw: object) -> dict[str, int]:
+    if not isinstance(raw, dict):
+        return {}
+    counts: dict[str, int] = {}
+    for det, count in raw.items():
+        if not isinstance(det, str):
+            continue
+        try:
+            normalized = int(count)
+        except (TypeError, ValueError):
+            continue
+        if normalized > 0:
+            counts[det] = normalized
+    return counts
+
+
+def render_findings_exploration_section(batch: PromptBatchPayload) -> str:
     """Render CLI exploration commands for detector findings relevant to this batch."""
     all_counts: dict[str, int] = {}
     for key in ("judgment_finding_counts", "mechanical_finding_counts"):
-        raw = batch.get(key)
-        if isinstance(raw, dict):
-            for det, count in raw.items():
-                try:
-                    n = int(count)  # type: ignore[arg-type]
-                except (TypeError, ValueError):
-                    continue
-                if n > 0:
-                    all_counts[det] = n
+        all_counts.update(_coerce_finding_counts(batch.get(key)))
     if not all_counts:
         return ""
 
@@ -341,9 +424,9 @@ def render_dimension_focus(dim_set: set[str]) -> str:
 
 
 def explode_to_single_dimension(
-    batches: list[dict[str, object]],
+    batches: list[PromptBatchPayload],
     dimension_prompts: dict[str, dict[str, object]] | None = None,
-) -> list[dict[str, object]]:
+) -> list[PromptBatchPayload]:
     """Split multi-dimension batches into one batch per dimension.
 
     Preserves seed files and rationale — each exploded batch keeps the same
@@ -352,14 +435,14 @@ def explode_to_single_dimension(
     scoped to its single dimension.
     """
     prompts = dimension_prompts or {}
-    result: list[dict[str, object]] = []
+    result: list[PromptBatchPayload] = []
     for batch in batches:
         dims = batch.get("dimensions", [])
         if not isinstance(dims, list):
             result.append(batch)
             continue
         for dim in dims:
-            exploded: dict[str, object] = {**batch, "dimensions": [dim]}
+            exploded: PromptBatchPayload = {**batch, "dimensions": [dim]}
             dim_prompt = prompts.get(dim)
             if isinstance(dim_prompt, dict):
                 exploded["dimension_prompts"] = {str(dim): dim_prompt}
@@ -400,6 +483,63 @@ def render_dimension_prompts_block(
     return "\n".join(lines) + "\n"
 
 
+def render_dimension_context_block(
+    dimensions: tuple[str, ...],
+    dimension_contexts: dict[str, dict],
+) -> str:
+    """Render accumulated codebase context for dimensions that have insights.
+
+    Only surfaces headers in the prompt text — full descriptions are in the
+    blind packet's ``dimension_contexts`` section.
+    """
+    if not dimensions or not dimension_contexts:
+        return ""
+
+    sections: list[str] = []
+    for dim in dimensions:
+        ctx = dimension_contexts.get(dim)
+        if not isinstance(ctx, dict):
+            continue
+        insights = ctx.get("insights")
+        if not isinstance(insights, list) or not insights:
+            continue
+        lines: list[str] = [f"### {dim}"]
+        for insight in insights:
+            if not isinstance(insight, dict):
+                continue
+            header = str(insight.get("header", "")).strip()
+            if not header:
+                continue
+            settled = insight.get("settled", False)
+            positive = insight.get("positive", False)
+            tags = []
+            if settled:
+                tags.append("settled")
+            if positive:
+                tags.append("+")
+            prefix = f"[{', '.join(tags)}] " if tags else ""
+            lines.append(f"- {prefix}{header}")
+        if len(lines) > 1:
+            sections.append("\n".join(lines))
+
+    if not sections:
+        return ""
+
+    header_block = (
+        "## Codebase Characteristics\n\n"
+        "Previous reviews established these characteristics. [+] marks positive\n"
+        "patterns; [settled] means confirmed. Augment this list: add new\n"
+        "observations, refine descriptions, settle or remove items as needed.\n"
+        "For full details, read `dimension_contexts.{dimension}.insights`.\n\n"
+    )
+    footer = (
+        "\nPrinciples: Keep your own context updates succinct. Each insight should have\n"
+        "a clear header (5-10 words) and a description explaining WHY, not WHAT.\n"
+        "Positive patterns get `positive: true`. Settle items when confident.\n\n"
+    )
+    return header_block + "\n\n".join(sections) + footer
+
+
 def render_scoring_frame() -> str:
     return (
         "YOUR TASK: Read the code for this batch's dimension. Judge "
@@ -419,29 +559,42 @@ def render_scan_evidence_note() -> str:
     )
 
 
-def render_seed_files_block(context: PromptBatchContext) -> str:
-    return f"Seed files (start here):\n{context.seed_files_text}\n\n"
-
-
 def render_task_requirements(*, issues_cap: int, dim_set: set[str]) -> str:
     dim_focus = render_dimension_focus(dim_set)
-    # Build numbered items; dimension focus items get renumbered dynamically.
     lines = [
-        "Task requirements:",
-        "1. Read the blind packet's `system_prompt` — it contains scoring rules and calibration.",
-        "2. Start from the seed files, then freely explore the repository to build your understanding.",
-        "3. Keep issues and scoring scoped to this batch's dimension.",
-        "4. Respect scope controls: do not include files/directories marked by `exclude`, `suppress`, or non-production zone overrides.",
-        f"5. Return 0-{issues_cap} issues for this batch (empty array allowed).",
+        "Phase 1 — Observe:",
+        "1. Read the blind packet's `system_prompt` — scoring rules and calibration.",
+        "2. Study the dimension rubric (description, look_for, skip).",
+        "3. Review the existing characteristics list — which are settled? Which are positive? What needs updating?",
+        "4. Explore the codebase freely. Use scan evidence, historical issues, and mechanical findings as navigation aids.",
+        "5. Adjudicate mechanical concern signals (confirm/dismiss with fingerprint).",
+        "6. Augment the characteristics list via context_updates: positive patterns (positive: true), neutral characteristics, design insights.",
+        "7. Collect defects for issues[].",
+        "8. Respect scope controls: exclude files/directories marked by `exclude`, `suppress`, or non-production zone overrides.",
+        "9. Output a Phase 1 summary: list ALL characteristics for this dimension (existing + new, mark [+] for positive) and all defects collected. This is your consolidated reference for Phase 2.",
+        "",
+        "Phase 2 — Judge (after Phase 1 is complete):",
+        "10. Keep issues and scoring scoped to this batch's dimension.",
+        f"11. Return 0-{issues_cap} issues for this batch (empty array allowed).",
     ]
-    next_num = 6
+    next_num = 12
     if dim_focus:
         for focus_line in dim_focus.rstrip("\n").split("\n"):
             lines.append(f"{next_num}. {focus_line.lstrip('0123456789abcdefghij. ')}")
             next_num += 1
     lines.append(
-        f"{next_num}. Complete `dimension_judgment` for your dimension — all three fields "
-        "(strengths, issue_character, score_rationale) are required. Write the judgment BEFORE setting the score."
+        f"{next_num}. Complete `dimension_judgment`: write dimension_character "
+        "(synthesizing characteristics and defects) then score_rationale. "
+        "Set the score LAST."
+    )
+    next_num += 1
+    lines.append(
+        f"{next_num}. Output context_updates with your Phase 1 observations. "
+        "Use `add` with a clear header (5-10 words) and description (1-3 "
+        "sentences focused on WHY, not WHAT). Positive patterns get "
+        "`positive: true`. New insights can be `settled: true` when confident. "
+        "Use `settle` to promote existing unsettled insights. Use `remove` for "
+        "insights no longer true. Omit context_updates if no changes."
     )
     next_num += 1
     lines.append(f"{next_num}. Do not edit repository files.")
@@ -464,14 +617,17 @@ def join_non_empty_sections(*sections: str) -> str:
 
 __all__ = [
     "PromptBatchContext",
+    "PromptBatchPayload",
     "batch_dimension_prompts",
     "coerce_string_list",
     "build_batch_context",
     "explode_to_single_dimension",
+    "render_dimension_context_block",
     "render_dimension_prompts_block",
     "SCAN_EVIDENCE_FOCUS_BY_DIMENSION",
     "render_scan_evidence_focus",
     "render_historical_focus",
+    "render_dimension_deferral_context",
     "render_findings_exploration_section",
     "render_judgment_findings_section",
     "render_mechanical_concern_signals",
@@ -481,7 +637,6 @@ __all__ = [
     "render_dimension_focus",
     "render_scoring_frame",
     "render_scan_evidence_note",
-    "render_seed_files_block",
     "render_task_requirements",
     "render_scope_enums",
     "join_non_empty_sections",

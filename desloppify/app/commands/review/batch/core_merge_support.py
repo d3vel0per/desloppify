@@ -20,6 +20,12 @@ from .scoring import DimensionMergeScorer
 _DIMENSION_SCORER = DimensionMergeScorer()
 
 
+def _coerce_numeric_score(score: object) -> float | None:
+    if isinstance(score, bool) or not isinstance(score, int | float):
+        return None
+    return float(score)
+
+
 def assessment_weight(
     *,
     dimension: str,
@@ -39,23 +45,10 @@ def assessment_weight(
     return float(1 + note_evidence + issue_count)
 
 
-def _issue_pressure_by_dimension(
-    issues: list[BatchIssuePayload],
-    *,
-    dimension_notes: dict[str, BatchDimensionNotePayload],
-) -> tuple[dict[str, float], dict[str, int]]:
-    """Summarize how strongly issues should pull dimension scores down."""
-    return _DIMENSION_SCORER.issue_pressure_by_dimension(
-        issues,
-        dimension_notes=dimension_notes,
-    )
-
-
 def _accumulate_batch_scores(
     result: BatchResultPayload,
     *,
     score_buckets: dict[str, list[tuple[float, float]]],
-    score_raw_by_dim: dict[str, list[float]],
     merged_dimension_notes: dict[str, BatchDimensionNotePayload],
     abstraction_axis_scores: dict[str, list[tuple[float, float]]],
     abstraction_sub_axes: tuple[str, ...],
@@ -64,20 +57,20 @@ def _accumulate_batch_scores(
     result_issues = result["issues"]
     result_notes = result["dimension_notes"]
     for key, score in result["assessments"].items():
-        if isinstance(score, bool):
-            continue
-        score_value, weight = _weighted_batch_score(
+        weighted_score = _weighted_batch_score(
             key,
             score,
             issues=result_issues,
             dimension_notes=result_notes,
         )
+        if weighted_score is None:
+            continue
+        score_value, weight = weighted_score
         _record_batch_score(
             key,
             score_value,
             weight,
             score_buckets=score_buckets,
-            score_raw_by_dim=score_raw_by_dim,
         )
         note = result_notes.get(key)
         _merge_strongest_dimension_note(key, note, merged_dimension_notes=merged_dimension_notes)
@@ -96,8 +89,10 @@ def _weighted_batch_score(
     *,
     issues: list[BatchIssuePayload],
     dimension_notes: dict[str, BatchDimensionNotePayload],
-) -> tuple[float, float]:
-    score_value = float(score)  # type: ignore[arg-type]
+) -> tuple[float, float] | None:
+    score_value = _coerce_numeric_score(score)
+    if score_value is None:
+        return None
     weight = assessment_weight(
         dimension=key,
         issues=issues,
@@ -112,10 +107,8 @@ def _record_batch_score(
     weight: float,
     *,
     score_buckets: dict[str, list[tuple[float, float]]],
-    score_raw_by_dim: dict[str, list[float]],
 ) -> None:
     score_buckets.setdefault(key, []).append((score_value, weight))
-    score_raw_by_dim.setdefault(key, []).append(score_value)
 
 
 def _evidence_count(note: BatchDimensionNotePayload | None) -> int:
@@ -205,17 +198,9 @@ def _accumulate_batch_quality(
 
 def _compute_merged_assessments(
     score_buckets: dict[str, list[tuple[float, float]]],
-    score_raw_by_dim: dict[str, list[float]],
-    issue_pressure_by_dim: dict[str, float],
-    issue_count_by_dim: dict[str, int],
 ) -> dict[str, float]:
-    """Compute pressure-adjusted weighted mean for each dimension."""
-    return _DIMENSION_SCORER.merge_scores(
-        score_buckets,
-        score_raw_by_dim,
-        issue_pressure_by_dim,
-        issue_count_by_dim,
-    )
+    """Compute merged weighted mean for each dimension."""
+    return _DIMENSION_SCORER.merge_scores(score_buckets)
 
 
 def _compute_abstraction_components(
@@ -253,5 +238,4 @@ __all__ = [
     "_compute_abstraction_components",
     "_compute_merged_assessments",
     "_issue_identity_key",
-    "_issue_pressure_by_dimension",
 ]

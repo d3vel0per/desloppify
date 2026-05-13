@@ -8,7 +8,7 @@ from pathlib import Path
 
 import desloppify.app.commands.helpers.display as display_mod
 import desloppify.app.commands.next.render_support as next_render_support_mod
-import desloppify.app.commands.helpers.persist as helpers_persist_mod
+import desloppify.app.commands.helpers.state_persistence as helpers_persist_mod
 import desloppify.app.commands.resolve.queue_guard as resolve_queue_guard_mod
 import desloppify.app.commands.resolve.render_support as resolve_render_support_mod
 import desloppify.app.commands.suppress as suppress_cmd_mod
@@ -39,7 +39,7 @@ import desloppify.engine.planning.render_sections as planning_render_sections_mo
 import desloppify.engine.planning.scorecard_policy as dimension_policy_mod
 import desloppify.engine.hook_registry as hook_registry_mod
 import desloppify.intelligence.narrative.signals as narrative_signals_mod
-import desloppify.intelligence.review.context_holistic.selection_contexts as selection_contexts_mod
+import desloppify.intelligence.review.context_holistic.selection.contexts as selection_contexts_mod
 import desloppify.intelligence.review.selection_cache as review_selection_cache_mod
 import desloppify.languages._framework.scoped_store as scoped_store_mod
 import desloppify.languages.csharp.detectors.deps_support_projects as csharp_deps_support_mod
@@ -134,33 +134,16 @@ def test_engine_modules_avoid_app_layer_import_paths():
     assert "desloppify.app.output.scorecard_parts.dimensions" not in dimension_rows_src
 
 
-def test_app_plan_modules_avoid_private_engine_plan_imports():
-    package_root = Path(__file__).resolve().parents[2]
-    rel_paths = [
-        "app/commands/plan/cmd.py",
-        "app/commands/plan/cluster/dispatch.py",
-        "app/commands/plan/override_io.py",
-        "app/commands/plan/override_misc.py",
-        "app/commands/plan/override_skip.py",
-        "app/commands/plan/override_resolve_cmd.py",
-        "app/commands/plan/override_resolve_helpers.py",
-        "app/commands/plan/triage/helpers.py",
-        "app/commands/plan/triage/runner/stage_validation.py",
-        "app/commands/plan/triage/runner/stage_prompts.py",
-        "app/commands/resolve/cmd.py",
-        "app/commands/review/importing/cmd.py",
-    ]
-    for rel_path in rel_paths:
-        text = (package_root / rel_path).read_text(encoding="utf-8")
-        assert "desloppify.engine._plan" not in text
+def test_app_plan_modules_avoid_old_plan_queue_facade():
+    """After plan_queue removal, app modules import _plan directly.
 
-
-def test_app_package_avoids_private_engine_plan_imports() -> None:
+    This test verifies the *old* facade is not referenced.
+    """
     package_root = Path(__file__).resolve().parents[2]
     app_root = package_root / "app"
     for module_path in app_root.rglob("*.py"):
         text = module_path.read_text(encoding="utf-8")
-        assert "desloppify.engine._plan" not in text, str(module_path.relative_to(package_root))
+        assert "desloppify.engine.plan_queue" not in text, str(module_path.relative_to(package_root))
 
 
 def test_selected_command_modules_use_focused_plan_facades() -> None:

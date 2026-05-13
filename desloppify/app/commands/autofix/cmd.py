@@ -15,7 +15,7 @@ from .apply_flow import (
     _report_dry_run,
     _warn_uncommitted_changes,
 )
-from .options import _resolve_fixer_config
+from .fixer_selection import resolve_fixer_config
 
 
 def cmd_autofix(args: argparse.Namespace) -> None:
@@ -25,7 +25,7 @@ def cmd_autofix(args: argparse.Namespace) -> None:
     dry_run = getattr(args, "dry_run", False)
     path = Path(args.path)
 
-    lang, fixer = _resolve_fixer_config(args, fixer_name)
+    lang, fixer = resolve_fixer_config(args, fixer_name)
 
     if not dry_run:
         _warn_uncommitted_changes()
@@ -37,7 +37,7 @@ def cmd_autofix(args: argparse.Namespace) -> None:
     raw = fixer.fix(entries, dry_run=dry_run)
     results = raw.entries
     skip_reasons = raw.skip_reasons
-    total_items = sum(len(r["removed"]) for r in results)
+    total_items = sum(len(r["removed"]) if "removed" in r else 1 for r in results)
     total_lines = sum(r.get("lines_removed", 0) for r in results)
     _print_fix_summary(fixer, results, total_items, total_lines, dry_run)
 

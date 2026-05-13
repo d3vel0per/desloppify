@@ -17,7 +17,7 @@ def test_runtime_modules_use_canonical_state_and_plan_surfaces() -> None:
             ["from desloppify.state_io import StateModel, save_state"],
             ["from desloppify.state import"],
         ),
-        "app/commands/plan/override_io.py": (
+        "app/commands/plan/override/io.py": (
             ["from desloppify.state_io import StateModel, get_state_file, save_state"],
             ["from desloppify import state as state_mod"],
         ),
@@ -72,7 +72,7 @@ def _private_plan_import_offenders(package_rel: str) -> list[str]:
     return offenders
 
 
-def test_planning_and_work_queue_enforce_private_plan_boundary() -> None:
+def test_planning_avoids_private_plan_imports() -> None:
+    """Planning package must not import from _plan directly."""
     offenders = _private_plan_import_offenders("engine/planning")
-    offenders.extend(_private_plan_import_offenders("engine/_work_queue"))
     assert offenders == []

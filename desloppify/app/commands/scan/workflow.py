@@ -10,9 +10,8 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from desloppify.languages.framework import LangRun
 
-from desloppify import state as state_mod
 from desloppify.app.commands.helpers.lang import resolve_lang, resolve_lang_settings
-from desloppify.app.commands.helpers.runtime import command_runtime
+from desloppify.app.commands.helpers.command_runtime import command_runtime
 from desloppify.app.commands.helpers.runtime_options import resolve_lang_runtime_options
 from desloppify.base.config import target_strict_score_from_config
 from desloppify.app.commands.scan.coverage import (
@@ -24,15 +23,15 @@ from desloppify.app.commands.scan.coverage import (
 from desloppify.app.commands.scan.coverage import (
     seed_runtime_coverage_warnings as _seed_runtime_coverage_warnings,
 )
+from desloppify.app.commands.scan.plan_reconcile import (
+    reconcile_plan_post_scan as _reconcile_plan_post_scan_impl,
+)
 from desloppify.app.commands.scan.helpers import (
     audit_excluded_dirs,
     collect_codebase_metrics,
     effective_include_slow,
     resolve_scan_profile,
     warn_explicit_lang_with_no_files,
-)
-from desloppify.app.commands.scan.plan_reconcile import (
-    reconcile_plan_post_scan as _reconcile_plan_post_scan_impl,
 )
 from desloppify.app.commands.scan.wontfix import (
     augment_with_stale_wontfix_issues as _augment_stale_wontfix_impl,
@@ -46,9 +45,15 @@ from desloppify.base.discovery.source import (
     get_exclusions,
 )
 from desloppify.base.discovery.paths import get_project_root
+from desloppify.engine._state.filtering import path_scoped_issues
+from desloppify.engine._state.merge import MergeScanOptions, merge_scan
+from desloppify.engine._state.noise import (
+    apply_issue_noise_budget,
+    resolve_issue_noise_settings,
+)
 from desloppify.engine._work_queue.issues import mark_stale_holistic
 from desloppify.engine.planning.scan import PlanScanOptions, generate_issues as generate_plan_issues
-from desloppify.intelligence.review.dimensions.metadata import (
+from desloppify.base.subjective_dimensions import (
     resettable_default_dimensions,
 )
 from desloppify.languages.framework import (
@@ -57,7 +62,10 @@ from desloppify.languages.framework import (
     disable_parse_cache,
     enable_parse_cache,
     make_lang_run,
+    reset_script_import_caches,
 )
+from desloppify.state_io import StateModel, ensure_state_defaults, save_state, utc_now
+from desloppify.state_scoring import ScoreSnapshot, score_snapshot
 
 _WONTFIX_DECAY_SCANS_DEFAULT = 20
 
@@ -84,7 +92,7 @@ def _reconcile_plan_post_scan(runtime: ScanRuntime) -> None:
 
 
 def _state_subjective_assessments(
-    state: state_mod.StateModel,
+    state: StateModel,
 ) -> dict[str, object]:
     """Return normalized subjective assessment store from state."""
     assessments = state.get("subjective_assessments")
@@ -95,10 +103,10 @@ def _state_subjective_assessments(
     )
 
 
-def _state_lang_capabilities(
-    state: state_mod.StateModel,
+def _ensure_state_lang_capabilities(
+    state: StateModel,
 ) -> dict[str, dict[str, object]]:
-    """Return normalized language capability map from state."""
+    """Return language capability map, creating storage when missing."""
     capabilities = state.get("lang_capabilities")
     if capabilities is None:
         normalized: dict[str, dict[str, object]] = {}
@@ -111,9 +119,23 @@ def _state_lang_capabilities(
     )
 
 
-def _state_issues(state: state_mod.StateModel) -> dict[str, dict[str, Any]]:
+def _state_review_cache(state: StateModel) -> dict[str, object]:
+    """Return language review cache payload, creating storage when missing."""
+    review_cache = state.get("review_cache")
+    if review_cache is None:
+        normalized: dict[str, object] = {}
+        state["review_cache"] = normalized
+        return normalized
+    if isinstance(review_cache, dict):
+        return review_cache
+    raise ScanStateContractError(
+        "state.review_cache must be an object when present"
+    )
+
+
+def _state_issues(state: StateModel) -> dict[str, dict[str, Any]]:
     """Return normalized issue map from state."""
-    issues = state.get("issues")
+    issues = state.get("work_items")
     if isinstance(issues, dict):
         return issues
     raise ScanStateContractError(
@@ -132,7 +154,7 @@ class ScanRuntime:
 
     args: argparse.Namespace
     state_path: Path | None
-    state: state_mod.StateModel
+    state: StateModel
     path: Path
     config: dict[str, object]
     lang: LangRun | None
@@ -143,6 +165,9 @@ class ScanRuntime:
     reset_subjective_count: int = 0
     coverage_warnings: list[DetectorCoverageRecord] = field(default_factory=list)
     force_rescan: bool = False
+    scan_diff: dict[str, object] | None = None
+    prev_dim_scores: dict[str, object] | None = None
+    prev_last_scan: str | None = None
 
 
 @dataclass
@@ -171,7 +196,7 @@ class ScanNoiseSnapshot:
 def _configure_lang_runtime(
     args: argparse.Namespace,
     config: dict[str, object],
-    state: state_mod.StateModel,
+    state: StateModel,
     lang: LangRun | None,
 ) -> LangRun | None:
     """Populate runtime context and threshold overrides for a selected language."""
@@ -183,7 +208,7 @@ def _configure_lang_runtime(
     runtime_lang = make_lang_run(
         lang,
         overrides=LangRunOverrides(
-            review_cache=state.get("review_cache", {}),
+            review_cache=_state_review_cache(state),
             review_max_age_days=config.get("review_max_age_days", 30),
             subjective_assessments=_state_subjective_assessments(state),
             runtime_settings=lang_settings,
@@ -193,7 +218,7 @@ def _configure_lang_runtime(
         ),
     )
 
-    lang_capabilities = _state_lang_capabilities(state)
+    lang_capabilities = _ensure_state_lang_capabilities(state)
     lang_capabilities[runtime_lang.name] = {
         "fixers": sorted(runtime_lang.fixers.keys()),
         "typecheck_cmd": runtime_lang.typecheck_cmd,
@@ -221,7 +246,7 @@ def _apply_assessment_reset(payload: dict, *, source: str, now: str) -> None:
 
 
 def _reset_subjective_assessments_for_scan_reset(
-    state: state_mod.StateModel,
+    state: StateModel,
     *,
     lang_name: str | None = None,
 ) -> int:
@@ -235,7 +260,7 @@ def _reset_subjective_assessments_for_scan_reset(
     }
     reset_keys.update(_subjective_reset_dimensions(lang_name=lang_name))
 
-    now = state_mod.utc_now()
+    now = utc_now()
     source = "scan_reset_subjective"
     for key in sorted(reset_keys):
         payload = assessments.get(key)
@@ -256,11 +281,16 @@ def _reset_subjective_assessments_for_scan_reset(
 
 def prepare_scan_runtime(args: argparse.Namespace) -> ScanRuntime:
     """Resolve state/config/language and apply scan-time runtime settings."""
+    path = Path(args.path)
+    if not path.is_dir():
+        raise ScanStateContractError(
+            f"scan --path must point to an existing directory: {path}"
+        )
     runtime = command_runtime(args)
     state_file = runtime.state_path
     state = runtime.state if isinstance(runtime.state, dict) else {}
-    state_mod.ensure_state_defaults(state)
-    path = Path(args.path)
+    ensure_state_defaults(state)
+    reset_script_import_caches(str(path))
     config = runtime.config if isinstance(runtime.config, dict) else {}
     lang_config = resolve_lang(args)
     reset_subjective_count = 0
@@ -299,13 +329,16 @@ def prepare_scan_runtime(args: argparse.Namespace) -> ScanRuntime:
 def _augment_with_stale_exclusion_issues(
     issues: list[dict[str, Any]],
     runtime: ScanRuntime,
+    *,
+    scanned_files: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Append stale exclude issues when excluded dirs are unreferenced."""
     extra_exclusions = get_exclusions()
     if not (extra_exclusions and runtime.lang and runtime.lang.file_finder):
         return issues
 
-    scanned_files = runtime.lang.file_finder(runtime.path)
+    if scanned_files is None:
+        scanned_files = runtime.lang.file_finder(runtime.path)
     stale = audit_excluded_dirs(
         extra_exclusions, scanned_files, get_project_root()
     )
@@ -317,6 +350,21 @@ def _augment_with_stale_exclusion_issues(
     for stale_issue in stale:
         print(colorize(f"  ℹ {stale_issue['summary']}", "dim"))
     return augmented
+
+
+def _resolve_scanned_files(runtime: ScanRuntime) -> list[str]:
+    """Resolve scan file list once for post-generation lifecycle steps."""
+    if not runtime.lang:
+        return []
+    zone_map = getattr(runtime.lang, "zone_map", None)
+    if zone_map is not None and hasattr(zone_map, "all_files"):
+        files = zone_map.all_files()
+        if isinstance(files, list):
+            return files
+    file_finder = getattr(runtime.lang, "file_finder", None)
+    if not file_finder:
+        return []
+    return file_finder(runtime.path)
 
 
 def _augment_with_stale_wontfix_issues(
@@ -351,26 +399,34 @@ def run_scan_generation(
                 profile=runtime.profile,
             ),
         )
+        scanned_files = _resolve_scanned_files(runtime)
+        codebase_metrics = collect_codebase_metrics(
+            runtime.lang,
+            runtime.path,
+            files=scanned_files,
+        )
+        warn_explicit_lang_with_no_files(
+            runtime.args, runtime.lang, runtime.path, codebase_metrics
+        )
+        issues = _augment_with_stale_exclusion_issues(
+            issues,
+            runtime,
+            scanned_files=scanned_files,
+        )
+        decay_scans = _coerce_int(
+            runtime.config.get("wontfix_decay_scans"),
+            default=_WONTFIX_DECAY_SCANS_DEFAULT,
+        )
+        issues, monitored_wontfix = _augment_with_stale_wontfix_issues(
+            issues,
+            runtime,
+            decay_scans=max(decay_scans, 0),
+        )
+        potentials["stale_wontfix"] = monitored_wontfix
+        return issues, potentials, codebase_metrics
     finally:
         disable_parse_cache()
         disable_file_cache()
-
-    codebase_metrics = collect_codebase_metrics(runtime.lang, runtime.path)
-    warn_explicit_lang_with_no_files(
-        runtime.args, runtime.lang, runtime.path, codebase_metrics
-    )
-    issues = _augment_with_stale_exclusion_issues(issues, runtime)
-    decay_scans = _coerce_int(
-        runtime.config.get("wontfix_decay_scans"),
-        default=_WONTFIX_DECAY_SCANS_DEFAULT,
-    )
-    issues, monitored_wontfix = _augment_with_stale_wontfix_issues(
-        issues,
-        runtime,
-        decay_scans=max(decay_scans, 0),
-    )
-    potentials["stale_wontfix"] = monitored_wontfix
-    return issues, potentials, codebase_metrics
 
 
 def merge_scan_results(
@@ -385,9 +441,9 @@ def merge_scan_results(
     path_changed = prev_scan_path is not None and prev_scan_path != scan_path_rel
 
     if not path_changed:
-        prev = state_mod.score_snapshot(runtime.state)
+        prev = score_snapshot(runtime.state)
     else:
-        prev = state_mod.ScoreSnapshot(None, None, None, None)
+        prev = ScoreSnapshot(None, None, None, None)
     prev_dim_scores = (
         runtime.state.get("dimension_scores", {}) if not path_changed else {}
     )
@@ -397,11 +453,12 @@ def merge_scan_results(
     _persist_scan_coverage(runtime.state, runtime.lang)
 
     target_score = target_strict_score_from_config(runtime.config)
+    runtime.prev_last_scan = str(runtime.state.get("last_scan", "") or "") or None
 
-    diff = state_mod.merge_scan(
+    diff = merge_scan(
         runtime.state,
         issues,
-        options=state_mod.MergeScanOptions(
+        options=MergeScanOptions(
             lang=runtime.lang.name if runtime.lang else None,
             scan_path=scan_path_rel,
             force_resolve=getattr(runtime.args, "force_resolve", False),
@@ -411,19 +468,23 @@ def merge_scan_results(
             include_slow=runtime.effective_include_slow,
             ignore=runtime.config.get("ignore", []),
             subjective_integrity_target=target_score,
+            project_root=str(get_project_root()),
+            zone_map=runtime.lang.zone_map if runtime.lang else None,
         ),
     )
 
     mark_stale_holistic(
         runtime.state, runtime.config.get("holistic_max_age_days", 30)
     )
-    state_mod.save_state(
+    save_state(
         runtime.state,
         runtime.state_path,
         subjective_integrity_target=target_score,
     )
 
     _clear_needs_rescan_flag(runtime.config)
+    runtime.scan_diff = diff
+    runtime.prev_dim_scores = prev_dim_scores
     _reconcile_plan_post_scan(runtime)
 
     return ScanMergeResult(
@@ -437,22 +498,22 @@ def merge_scan_results(
 
 
 def resolve_noise_snapshot(
-    state: state_mod.StateModel,
+    state: StateModel,
     config: dict[str, object],
 ) -> ScanNoiseSnapshot:
     """Resolve noise budget settings and hidden issue counters."""
     noise_budget, global_noise_budget, budget_warning = (
-        state_mod.resolve_issue_noise_settings(config)
+        resolve_issue_noise_settings(config)
     )
     issues_by_id = _state_issues(state)
     open_issues = [
         issue
-        for issue in state_mod.path_scoped_issues(
+        for issue in path_scoped_issues(
             issues_by_id, state.get("scan_path")
         ).values()
         if issue.get("status") == "open"
     ]
-    _, hidden_by_detector = state_mod.apply_issue_noise_budget(
+    _, hidden_by_detector = apply_issue_noise_budget(
         open_issues,
         budget=noise_budget,
         global_budget=global_noise_budget,
@@ -477,7 +538,7 @@ def persist_reminder_history(
 
     runtime.state["reminder_history"] = narrative["reminder_history"]
     target_score = target_strict_score_from_config(runtime.config)
-    state_mod.save_state(
+    save_state(
         runtime.state,
         runtime.state_path,
         subjective_integrity_target=target_score,

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from desloppify.engine._plan.operations.cluster import add_to_cluster, create_cluster
-from desloppify.engine._plan.reconcile import reconcile_plan_after_scan
+from desloppify.engine._plan.scan_issue_reconcile import reconcile_plan_after_scan
 from desloppify.engine._plan.schema import empty_plan, ensure_plan_defaults
 
 # ---------------------------------------------------------------------------
@@ -144,3 +144,95 @@ def test_reconcile_no_log_when_no_changes():
     log = plan.get("execution_log", [])
     reconcile_entries = [e for e in log if e["action"] == "reconcile"]
     assert len(reconcile_entries) == 0
+
+
+def test_reconcile_prunes_existing_superseded_references():
+    """Already-superseded IDs should not linger in queue_order or clusters."""
+    plan = _plan_with_queue("a", "b")
+    ensure_plan_defaults(plan)
+    plan["superseded"]["a"] = {
+        "original_id": "a",
+        "status": "superseded",
+        "superseded_at": "2026-01-01T00:00:00+00:00",
+    }
+    plan["promoted_ids"] = ["a"]
+    create_cluster(plan, "my-cluster")
+    add_to_cluster(plan, "my-cluster", ["a", "b"])
+
+    result = reconcile_plan_after_scan(plan, _state_with_issues("b"))
+
+    assert result.changes > 0
+    assert "a" not in plan["queue_order"]
+    assert "a" not in plan["promoted_ids"]
+    assert "a" not in plan["clusters"]["my-cluster"]["issue_ids"]
+
+
+def test_reconcile_supersedes_resolved_action_references():
+    """Resolved IDs should not linger as queue/promoted/cluster work."""
+    plan = _plan_with_queue("a", "b")
+    ensure_plan_defaults(plan)
+    plan["promoted_ids"] = ["a", "b"]
+    create_cluster(plan, "my-cluster")
+    add_to_cluster(plan, "my-cluster", ["a", "b"])
+
+    state = _state_with_issues("b")
+    state["issues"]["a"] = {
+        "id": "a",
+        "status": "fixed",
+        "detector": "test",
+        "file": "test.py",
+        "tier": 1,
+        "confidence": "high",
+        "summary": "Issue a",
+    }
+
+    result = reconcile_plan_after_scan(plan, state)
+
+    assert "a" in result.superseded
+    assert "a" not in plan["queue_order"]
+    assert "a" not in plan["promoted_ids"]
+    assert "a" not in plan["clusters"]["my-cluster"]["issue_ids"]
+    assert "b" in plan["queue_order"]
+    assert "b" in plan["promoted_ids"]
+
+
+# ---------------------------------------------------------------------------
+# Active clusters completed when all items resolved
+# ---------------------------------------------------------------------------
+
+def test_reconcile_marks_active_cluster_done_when_all_items_resolved():
+    """An active cluster whose items are all fixed/wontfix should become done."""
+    plan = _plan_with_queue("a", "b")
+    ensure_plan_defaults(plan)
+    create_cluster(plan, "my-cluster")
+    add_to_cluster(plan, "my-cluster", ["a", "b"])
+    plan["clusters"]["my-cluster"]["execution_status"] = "active"
+
+    # Both items are resolved in state
+    state = _state_with_issues("a", "b", status="fixed")
+
+    result = reconcile_plan_after_scan(plan, state)
+
+    assert "my-cluster" in result.clusters_completed
+    assert plan["clusters"]["my-cluster"]["execution_status"] == "done"
+
+
+def test_reconcile_leaves_active_cluster_when_items_still_open():
+    """An active cluster with open items should stay active."""
+    plan = _plan_with_queue("a", "b")
+    ensure_plan_defaults(plan)
+    create_cluster(plan, "my-cluster")
+    add_to_cluster(plan, "my-cluster", ["a", "b"])
+    plan["clusters"]["my-cluster"]["execution_status"] = "active"
+
+    # "a" is fixed but "b" is still open
+    state = _state_with_issues("b")
+    state["issues"]["a"] = {
+        "id": "a", "status": "fixed", "detector": "test",
+        "file": "test.py", "tier": 1, "confidence": "high", "summary": "Issue a",
+    }
+
+    result = reconcile_plan_after_scan(plan, state)
+
+    assert "my-cluster" not in result.clusters_completed
+    assert plan["clusters"]["my-cluster"]["execution_status"] == "active"

@@ -12,12 +12,24 @@ from desloppify.languages import (
     available_langs,
     get_lang,
     register_lang,
-    registry_state,
 )
 from desloppify.languages._framework.base.types import DetectorPhase, LangConfig
-from desloppify.languages._framework.discovery import load_all
+from desloppify.languages._framework.registry.discovery import load_all
+from desloppify.languages._framework.registry import state as registry_state
 
 # ── register_lang ────────────────────────────────────────────
+
+
+def test_languages_module_does_not_re_export_framework_runtime_modules():
+    """The public languages module should stay focused on registration APIs."""
+    assert "discovery" not in vars(lang_mod)
+    assert "registry_state" not in vars(lang_mod)
+    assert "discovery" not in dir(lang_mod)
+    assert "registry_state" not in dir(lang_mod)
+    with pytest.raises(AttributeError):
+        _ = lang_mod.discovery
+    with pytest.raises(AttributeError):
+        _ = lang_mod.registry_state
 
 
 def test_register_lang_adds_to_registry():
@@ -170,6 +182,19 @@ def test_auto_detect_gdscript_project(tmp_path):
 
     result = auto_detect_lang(tmp_path)
     assert result == "gdscript"
+
+
+def test_auto_detect_rust_project(tmp_path):
+    """Project with Cargo.toml and .rs files auto-detects as rust."""
+    (tmp_path / "Cargo.toml").write_text(
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"
+    )
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "main.rs").write_text("fn main() {}\n")
+
+    result = auto_detect_lang(tmp_path)
+    assert result == "rust"
 
 
 # ── LangConfig basics ───────────────────────────────────────

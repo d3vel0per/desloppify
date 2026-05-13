@@ -12,7 +12,7 @@ from typing import Any
 
 from desloppify.app.cli_support.parser import create_parser as _create_parser
 from desloppify.app.commands.helpers.lang import resolve_lang
-from desloppify.app.commands.helpers.runtime import CommandRuntime
+from desloppify.app.commands.helpers.command_runtime import CommandRuntime
 from desloppify.app.commands.helpers.state import state_path
 from desloppify.app.commands.registry import CommandHandler, get_command_handlers
 from desloppify.base.config import load_config
@@ -20,7 +20,7 @@ from desloppify.base.discovery.source import set_exclusions
 from desloppify.base.exception_sets import CommandError
 from desloppify.base.output.fallbacks import log_best_effort_failure
 from desloppify.base.output.terminal import colorize
-from desloppify.base.discovery.paths import get_default_path, get_project_root
+from desloppify.base.discovery.paths import get_default_scan_path, get_project_root
 from desloppify.base.registry import detector_names, on_detector_registered
 from desloppify.base.runtime_state import runtime_scope
 from desloppify.languages import available_langs
@@ -106,6 +106,23 @@ def _apply_persisted_exclusions(
     )
 
 
+def _project_root_from_state_path(state_path_value: str | Path | None) -> Path | None:
+    """Infer project root from an explicit state path under ``.desloppify``."""
+    if state_path_value in (None, ""):
+        return None
+    try:
+        state_file = Path(state_path_value).resolve()
+    except OSError:
+        return None
+    if state_file.parent.name != ".desloppify":
+        return None
+    if state_file.name == "state.json" or (
+        state_file.name.startswith("state-") and state_file.suffix == ".json"
+    ):
+        return state_file.parent.parent
+    return None
+
+
 def _resolve_default_path(args: argparse.Namespace) -> None:
     """Fill args.path from detected language or default source path.
 
@@ -114,6 +131,8 @@ def _resolve_default_path(args: argparse.Namespace) -> None:
     the preceding scan even when the project files are not under ``src/``.
     """
     if getattr(args, "path", None) is not None:
+        return
+    if not hasattr(args, "path"):
         return
     runtime_root = get_project_root()
     if getattr(args, "command", None) == "review":
@@ -128,10 +147,12 @@ def _resolve_default_path(args: argparse.Namespace) -> None:
         except (OSError, KeyError, ValueError, TypeError, AttributeError) as exc:
             log_best_effort_failure(logger, "resolve default review path from saved state", exc)
     lang = resolve_lang(args)
-    if lang:
-        args.path = str(runtime_root / lang.default_src)
-    else:
-        args.path = str(get_default_path())
+    args.path = str(
+        get_default_scan_path(
+            project_root=runtime_root,
+            default_src=lang.default_src if lang else None,
+        )
+    )
 
 
 def _load_shared_runtime(args: argparse.Namespace) -> None:
@@ -246,13 +267,21 @@ def main() -> None:
         return
 
     try:
-        with runtime_scope():
+        with runtime_scope() as runtime:
+            inferred = _project_root_from_state_path(getattr(args, "state", None))
+            if inferred is not None:
+                runtime.project_root = inferred
             _warn_if_running_installed_package_from_checkout()
-            _resolve_default_path(args)
-            _load_shared_runtime(args)
 
-            handler = _resolve_handler(args.command)
-            handler(args)
+            # Lightweight commands that don't need state/config/exclusions.
+            if args.command in {"setup", "update-skill"}:
+                handler = _resolve_handler(args.command)
+                handler(args)
+            else:
+                _resolve_default_path(args)
+                _load_shared_runtime(args)
+                handler = _resolve_handler(args.command)
+                handler(args)
     except CommandError as exc:
         print(colorize(f"  {exc.message}", "red"), file=sys.stderr)
         sys.exit(exc.exit_code)

@@ -30,14 +30,21 @@ todos/
 dogfood-observations.md
 pytest-full.xml
 
+# Secrets
+.env
+
 # Dev tool configs
 .importlinter
 
 # Local agent-generated skills (keep canonical copies under docs/)
-/.claude/skills/
-/.agents/skills/
+.claude/
+.agents/
 /skills/
-.claude/worktrees/
-CLAUDE.md
+/CLAUDE.md
+/AGENTS.md
 tasks/
-scripts/
+/scripts/
+cotton-desloppify/
+dev/review/__pycache__/
+dev/website/
+dev/release/release-notes-drafts/

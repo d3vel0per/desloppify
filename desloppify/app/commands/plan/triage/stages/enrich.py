@@ -9,6 +9,7 @@ from pathlib import Path
 
 from desloppify.base.output.terminal import colorize
 from desloppify.base.output.user_message import print_user_message
+from desloppify.engine.plan_triage import compute_triage_progress
 
 from .records import record_enrich_stage, resolve_reusable_report
 from ..validation.enrich_quality import evaluate_enrich_quality
@@ -19,12 +20,12 @@ from ..validation.enrich_checks import (
     _steps_without_effort,
     _underspecified_steps,
 )
-from ..helpers import (
-    count_log_activity_since,
-    has_triage_in_queue,
+from ..completion_flow import count_log_activity_since
+from ..review_coverage import (
+    active_triage_issue_ids,
     open_review_ids_from_state,
-    print_cascade_clear_feedback,
 )
+from ..stage_queue import has_triage_in_queue, print_cascade_clear_feedback
 from ..services import TriageServices, default_triage_services
 
 ColorizeFn = Callable[[str, str], str]
@@ -42,7 +43,9 @@ class EnrichStageDeps:
         resolve_reusable_report
     )
     record_enrich_stage: Callable[..., list[str]] = record_enrich_stage
-    count_log_activity_since: Callable[[dict, str], dict[str, int]] = count_log_activity_since
+    count_log_activity_since: Callable[[dict, str | None], dict[str, int]] = (
+        count_log_activity_since
+    )
     colorize: ColorizeFn = colorize
     print_user_message: Callable[[str], None] = print_user_message
     print_cascade_clear_feedback: Callable[[list[str], dict], None] = print_cascade_clear_feedback
@@ -75,8 +78,15 @@ def _require_confirmed_organize_stage(
     services: TriageServices,
     deps: EnrichStageDeps,
 ) -> bool:
+    progress = compute_triage_progress(stages)
     if stages.get("organize", {}).get("confirmed_at"):
         return True
+    if progress.current_stage != "enrich":
+        if progress.blocked_reason:
+            print(deps.colorize(f"  {progress.blocked_reason}", "red"))
+            if progress.next_command:
+                print(deps.colorize(f"  Run: {progress.next_command}", "dim"))
+            return False
     if not attestation:
         print(deps.colorize("  Cannot enrich: organize stage not confirmed.", "red"))
         print(deps.colorize("  Run: desloppify plan triage --confirm organize", "dim"))
@@ -258,6 +268,7 @@ def run_stage_enrich(
     if get_project_root is None:
         from desloppify.base.discovery.paths import get_project_root
 
+    triage_ids = active_triage_issue_ids(plan, state) or None
     quality_report = evaluate_enrich_quality(
         plan,
         get_project_root(),
@@ -267,6 +278,7 @@ def run_stage_enrich(
         include_missing_issue_refs=False,
         include_vague_detail=False,
         stale_issue_refs_severity=None,
+        triage_issue_ids=triage_ids,
     )
     underspec = quality_report.failure("underspecified")
     total_bare = underspec.total if underspec else 0

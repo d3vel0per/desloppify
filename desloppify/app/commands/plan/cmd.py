@@ -10,11 +10,12 @@ from desloppify.app.commands.helpers.queue_progress import (
     plan_aware_queue_breakdown,
 )
 from desloppify.app.commands.helpers.rendering import print_agent_plan
-from desloppify.app.commands.helpers.runtime import command_runtime
+from desloppify.app.commands.helpers.command_runtime import command_runtime
 from desloppify.app.commands.helpers.state import require_issue_inventory
 from desloppify.app.commands.plan.cluster import cmd_cluster_dispatch
 from desloppify.app.commands.plan.commit_log import cmd_commit_log_dispatch
 from desloppify.app.commands.plan.override import (
+    cmd_plan_backlog,
     cmd_plan_describe,
     cmd_plan_focus,
     cmd_plan_note,
@@ -28,6 +29,8 @@ from desloppify.app.commands.plan.policy_cmd import cmd_policy_dispatch
 from desloppify.app.commands.plan.queue_render import cmd_plan_queue
 from desloppify.app.commands.plan.repair_state import cmd_plan_repair_state
 from desloppify.app.commands.plan.reorder_handlers import cmd_plan_reorder
+from desloppify.app.commands.plan.reorder_handlers import cmd_plan_promote
+from desloppify.app.commands.plan.shared.cluster_membership import cluster_issue_ids
 from desloppify.app.commands.plan.triage.command import cmd_plan_triage
 from desloppify.engine.plan_state import (
     commit_tracking_summary,
@@ -139,7 +142,7 @@ def _print_cluster_summary(plan: dict, *, active: str | None) -> None:
         return
     for name, cluster in clusters.items():
         desc = cluster.get("description") or ""
-        member_count = len(cluster.get("issue_ids", []))
+        member_count = len(cluster_issue_ids(cluster))
         marker = " (focused)" if name == active else ""
         desc_str = f" — {desc}" if desc else ""
         print(f"    {name}: {member_count} items{desc_str}{marker}")
@@ -210,12 +213,14 @@ _PLAN_ACTION_HANDLERS = {
     "queue": cmd_plan_queue,
     "reset": _cmd_plan_reset,
     "reorder": cmd_plan_reorder,
+    "promote": cmd_plan_promote,
     "describe": cmd_plan_describe,
     "resolve": cmd_plan_resolve,
     "note": cmd_plan_note,
     "focus": cmd_plan_focus,
     "skip": cmd_plan_skip,
     "unskip": cmd_plan_unskip,
+    "backlog": cmd_plan_backlog,
     "reopen": cmd_plan_reopen,
     "cluster": cmd_cluster_dispatch,
     "triage": cmd_plan_triage,

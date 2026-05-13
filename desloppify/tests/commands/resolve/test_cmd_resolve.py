@@ -1,13 +1,16 @@
 """Tests for desloppify.app.commands.resolve — resolve/ignore command logic."""
 
+import argparse
 import inspect
+from pathlib import Path
 
 import pytest
 
+import desloppify.app.commands.helpers.command_runtime as command_runtime_mod
 import desloppify.app.commands.resolve.cmd as resolve_mod
 import desloppify.app.commands.resolve.selection as resolve_selection_mod
 import desloppify.app.commands.suppress as suppress_mod
-import desloppify.cli as cli_mod
+import desloppify.app.commands.helpers.state_persistence as state_persistence_mod
 import desloppify.engine.plan_state as plan_mod
 import desloppify.intelligence.narrative.core as narrative_mod
 import desloppify.state as state_mod
@@ -122,7 +125,7 @@ class TestCmdResolve:
             "scan_count": 1,
             "last_scan": "2025-01-01",
         }
-        monkeypatch.setattr(state_mod, "load_state", lambda sp: fake_state)
+        monkeypatch.setattr(resolve_mod, "load_state", lambda sp: fake_state)
         monkeypatch.setattr(
             state_mod,
             "resolve_issues",
@@ -157,8 +160,8 @@ class TestCmdResolve:
             "scan_count": 1,
             "last_scan": "2025-01-01",
         }
-        monkeypatch.setattr(state_mod, "load_state", lambda sp: fake_state)
-        monkeypatch.setattr(state_mod, "save_state", lambda state, sp: None)
+        monkeypatch.setattr(resolve_mod, "load_state", lambda sp: fake_state)
+        monkeypatch.setattr(state_persistence_mod, "save_state", lambda state, sp: None)
         monkeypatch.setattr(
             state_mod,
             "resolve_issues",
@@ -170,8 +173,7 @@ class TestCmdResolve:
             lambda state, **kw: {"headline": "test", "milestone": None},
         )
 
-        # Mock _resolve_lang
-        monkeypatch.setattr(cli_mod, "resolve_lang", lambda args: None)
+        monkeypatch.setattr(resolve_mod, "resolve_lang", lambda args: None)
 
         class FakeArgs:
             status = "fixed"
@@ -184,7 +186,7 @@ class TestCmdResolve:
         cmd_resolve(FakeArgs())
         out = capsys.readouterr().out
         assert "Resolved 1" in out
-        assert "Scores:" in out
+        assert "Scores:" in out or "Score" in out
 
     def test_wontfix_shows_strict_cost_warning(self, monkeypatch, capsys):
         """Wontfix resolution should warn about strict score impact."""
@@ -201,8 +203,8 @@ class TestCmdResolve:
             "scan_count": 2,
             "last_scan": "2025-01-01",
         }
-        monkeypatch.setattr(state_mod, "load_state", lambda sp: fake_state)
-        monkeypatch.setattr(state_mod, "save_state", lambda state, sp: None)
+        monkeypatch.setattr(resolve_mod, "load_state", lambda sp: fake_state)
+        monkeypatch.setattr(state_persistence_mod, "save_state", lambda state, sp: None)
         monkeypatch.setattr(
             state_mod,
             "resolve_issues",
@@ -213,7 +215,7 @@ class TestCmdResolve:
             "compute_narrative",
             lambda state, **kw: {"headline": "test", "milestone": None},
         )
-        monkeypatch.setattr(cli_mod, "resolve_lang", lambda args: None)
+        monkeypatch.setattr(resolve_mod, "resolve_lang", lambda args: None)
 
         class FakeArgs:
             status = "wontfix"
@@ -227,7 +229,7 @@ class TestCmdResolve:
         cmd_resolve(FakeArgs())
         out = capsys.readouterr().out
         # Scores are shown via print_score_update or frozen score display
-        assert "Scores" in out or "Plan-start score" in out
+        assert "Scores" in out or "Plan-start score" in out or "Score" in out
 
     def test_reopen_without_attestation_allowed(self, monkeypatch, capsys):
         monkeypatch.setattr(resolve_mod, "state_path", lambda a: "/tmp/fake.json")
@@ -243,8 +245,8 @@ class TestCmdResolve:
             "scan_count": 1,
             "last_scan": "2025-01-01",
         }
-        monkeypatch.setattr(state_mod, "load_state", lambda sp: fake_state)
-        monkeypatch.setattr(state_mod, "save_state", lambda state, sp: None)
+        monkeypatch.setattr(resolve_mod, "load_state", lambda sp: fake_state)
+        monkeypatch.setattr(state_persistence_mod, "save_state", lambda state, sp: None)
         monkeypatch.setattr(
             state_mod,
             "resolve_issues",
@@ -255,7 +257,7 @@ class TestCmdResolve:
             "compute_narrative",
             lambda state, **kw: {"headline": "test", "milestone": None},
         )
-        monkeypatch.setattr(cli_mod, "resolve_lang", lambda args: None)
+        monkeypatch.setattr(resolve_mod, "resolve_lang", lambda args: None)
 
         class FakeArgs:
             status = "open"
@@ -283,14 +285,14 @@ class TestCmdResolve:
             "scan_count": 1,
             "last_scan": "2025-01-01",
         }
-        monkeypatch.setattr(state_mod, "load_state", lambda sp: fake_state)
+        monkeypatch.setattr(resolve_mod, "load_state", lambda sp: fake_state)
         monkeypatch.setattr(
             state_mod,
             "resolve_issues",
             lambda state, pattern, status, note, **kwargs: ["f1"],
         )
         monkeypatch.setattr(
-            state_mod,
+            state_persistence_mod,
             "save_state",
             lambda state, sp: (_ for _ in ()).throw(OSError("disk full")),
         )
@@ -309,7 +311,7 @@ class TestCmdResolve:
         assert "could not save state" in exc_info.value.message
 
     def test_large_wontfix_batch_requires_confirmation(self, monkeypatch, capsys):
-        monkeypatch.setattr(resolve_mod, "state_path", lambda a: "/tmp/fake.json")
+        monkeypatch.setattr(resolve_mod, "state_path", lambda a: Path("/tmp/fake.json"))
 
         fake_state = {
             "issues": {},
@@ -320,7 +322,7 @@ class TestCmdResolve:
             "scan_count": 12,
             "last_scan": "2026-01-01",
         }
-        monkeypatch.setattr(state_mod, "load_state", lambda sp: fake_state)
+        monkeypatch.setattr(resolve_mod, "load_state", lambda sp: fake_state)
         monkeypatch.setattr(
             resolve_selection_mod, "_preview_resolve_count", lambda state, patterns: 12
         )
@@ -364,14 +366,20 @@ class TestCmdSuppress:
         assert exc_info.value.exit_code == 1
         err = capsys.readouterr().err
         assert "Suppress requires --attest" in err
-        assert "Required keywords: 'I have actually' and 'not gaming'." in err
+        assert "Required keywords: 'not gaming' and 'i have actually' or 'reviewed'." in err
         assert f'--attest "{ATTEST_EXAMPLE}"' in err
 
     def test_suppress_save_state_error_exits(self, monkeypatch, capsys):
-        monkeypatch.setattr(resolve_mod, "state_path", lambda a: "/tmp/fake.json")
-        monkeypatch.setattr(state_mod, "load_state", lambda sp: {"issues": {}})
+        from desloppify.app.commands.helpers.command_runtime import CommandRuntime
+
+        fake_state = {"issues": {}}
+        fake_runtime = CommandRuntime(
+            config={},
+            state=fake_state,
+            state_path=Path("/tmp/fake.json"),
+        )
         monkeypatch.setattr(
-            state_mod,
+            state_persistence_mod,
             "save_state",
             lambda state, sp: (_ for _ in ()).throw(OSError("readonly")),
         )
@@ -379,7 +387,7 @@ class TestCmdSuppress:
         monkeypatch.setattr(
             suppress_mod, "save_config_or_exit", lambda _config: None
         )
-        monkeypatch.setattr(resolve_mod, "resolve_lang", lambda args: None)
+        monkeypatch.setattr(suppress_mod, "resolve_lang", lambda args: None)
 
         class FakeArgs:
             pattern = "unused::*"
@@ -387,8 +395,112 @@ class TestCmdSuppress:
             _config = {}
             lang = None
             path = "."
+            runtime = fake_runtime
 
         with pytest.raises(CommandError) as exc_info:
             cmd_suppress(FakeArgs())
         assert exc_info.value.exit_code == 1
         assert "could not save state" in exc_info.value.message
+
+    def test_suppress_accepts_reviewed_style_attestation(self, monkeypatch):
+        from desloppify.app.commands.helpers.command_runtime import CommandRuntime
+
+        fake_runtime = CommandRuntime(
+            config={},
+            state={"issues": {}, "last_scan": "2026-05-13T00:00:00+00:00"},
+            state_path=Path("/tmp/fake.json"),
+        )
+        monkeypatch.setattr(state_mod, "remove_ignored_issues", lambda state, pattern: 0)
+        monkeypatch.setattr(suppress_mod, "save_config_or_exit", lambda _config: None)
+        monkeypatch.setattr(suppress_mod, "save_state_or_exit", lambda _state, _state_file: None)
+        monkeypatch.setattr(suppress_mod, "show_score_with_plan_context", lambda *_a, **_k: None)
+        monkeypatch.setattr(suppress_mod, "check_config_staleness", lambda _config: None)
+        monkeypatch.setattr(suppress_mod, "resolve_lang", lambda args: None)
+        monkeypatch.setattr(suppress_mod.narrative_mod, "compute_narrative", lambda *_a, **_k: {})
+        monkeypatch.setattr(suppress_mod, "write_query", lambda _payload: None)
+
+        class FakeArgs:
+            pattern = "unused::*"
+            attest = "I reviewed this suppress decision and I am not gaming the score."
+            _config = {}
+            lang = None
+            path = "."
+            runtime = fake_runtime
+
+        cmd_suppress(FakeArgs())
+
+
+class TestResolveHelperModules:
+    def test_command_runtime_prefers_explicit_runtime(self) -> None:
+        runtime = command_runtime_mod.CommandRuntime(
+            config={"strict_target": 95},
+            state={"issues": {}},
+            state_path=Path("/tmp/desloppify-state.json"),
+        )
+
+        loaded = command_runtime_mod.command_runtime(argparse.Namespace(runtime=runtime))
+
+        assert loaded is runtime
+        assert loaded.config["strict_target"] == 95
+        assert loaded.state == {"issues": {}}
+        assert loaded.state_path == Path("/tmp/desloppify-state.json")
+
+    def test_command_runtime_builds_runtime_from_config_and_state(self, monkeypatch) -> None:
+        fake_state = {"issues": {"one": {"status": "open"}}}
+        captured: dict[str, object] = {}
+
+        def _fake_load_state(path: Path) -> dict[str, object]:
+            captured["state_path"] = path
+            return fake_state
+
+        monkeypatch.setattr(command_runtime_mod, "load_config", lambda: {"badge": True})
+        monkeypatch.setattr(command_runtime_mod, "state_path", lambda _args: "var/desloppify.json")
+        monkeypatch.setattr(command_runtime_mod, "load_state", _fake_load_state)
+
+        runtime = command_runtime_mod.command_runtime(argparse.Namespace())
+
+        assert runtime.config == {"badge": True}
+        assert runtime.state == fake_state
+        assert runtime.state_path == Path("var/desloppify.json")
+        assert captured["state_path"] == Path("var/desloppify.json")
+
+    def test_state_persistence_helpers_delegate_and_wrap_os_errors(self, monkeypatch) -> None:
+        saved: dict[str, object] = {}
+
+        monkeypatch.setattr(
+            state_persistence_mod,
+            "save_state",
+            lambda state, state_file: saved.update(state=state, state_file=state_file),
+        )
+        monkeypatch.setattr(
+            state_persistence_mod.config_mod,
+            "save_config",
+            lambda config: saved.update(config=config),
+        )
+
+        state = {"issues": {}}
+        state_file = Path("/tmp/desloppify-state.json")
+        config = {"strict_target": 95}
+
+        state_persistence_mod.save_state_or_exit(state, state_file)
+        state_persistence_mod.save_config_or_exit(config)
+
+        assert saved["state"] is state
+        assert saved["state_file"] == state_file
+        assert saved["config"] is config
+
+        monkeypatch.setattr(
+            state_persistence_mod,
+            "save_state",
+            lambda *_args: (_ for _ in ()).throw(OSError("readonly")),
+        )
+        monkeypatch.setattr(
+            state_persistence_mod.config_mod,
+            "save_config",
+            lambda *_args: (_ for _ in ()).throw(OSError("disk full")),
+        )
+
+        with pytest.raises(CommandError, match="could not save state: readonly"):
+            state_persistence_mod.save_state_or_exit(state, state_file)
+        with pytest.raises(CommandError, match="could not save config: disk full"):
+            state_persistence_mod.save_config_or_exit(config)

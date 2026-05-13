@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from desloppify.intelligence.narrative._constants import _FEEDBACK_URL, STRUCTURAL_MERGE
 from desloppify.intelligence.narrative.core import (
     NarrativeContext,
     _count_open_by_detector,
@@ -135,6 +134,31 @@ class TestComputeHeadline:
         assert "plateaued" in result
         assert "Organization" in result
         assert "breakthrough" in result
+
+    def test_stagnation_headline_uses_current_plateau_streak(self):
+        history = [
+            _history_entry(strict_score=94.5),
+            _history_entry(strict_score=94.5),
+            _history_entry(strict_score=95.8),
+            _history_entry(strict_score=95.8),
+            _history_entry(strict_score=95.8),
+        ]
+
+        result = compute_headline(
+            phase="stagnation",
+            dimensions={"lowest_dimensions": []},
+            debt={"overall_gap": 0, "wontfix_count": 0},
+            milestone=None,
+            diff=None,
+            obj_strict=95.8,
+            obj_score=95.8,
+            stats={"open": 2},
+            history=history,
+        )
+
+        assert result is not None
+        assert "Score plateaued at 95.8 for 3 scans" in result
+        assert "for 5 scans" not in result
 
     def test_stagnation_with_wontfix(self):
         history = [
@@ -885,7 +909,7 @@ class TestComputeStrategy:
 
 
 class TestReviewHeadline:
-    """Headline should mention review issues in all phases."""
+    """Headline should mention review work items in all phases."""
 
     def test_review_suffix_in_middle_grind(self):
         """Review suffix should appear even during middle_grind (not just maintenance)."""
@@ -903,10 +927,10 @@ class TestReviewHeadline:
             open_by_detector=by_det,
         )
         assert headline is not None
-        assert "review issue" in headline.lower()
+        assert "review work item" in headline.lower()
 
     def test_review_suffix_with_uninvestigated(self):
-        """Uninvestigated review issues should mention show review."""
+        """Uninvestigated review work items should mention show review."""
         by_det = {"review": 2, "review_uninvestigated": 2}
         headline = compute_headline(
             "maintenance",
@@ -924,7 +948,7 @@ class TestReviewHeadline:
         assert "desloppify show review" in headline
 
     def test_review_suffix_all_investigated(self):
-        """When all review issues are investigated, show 'pending' not 'issues'."""
+        """When all review work items are investigated, show 'pending' not 'issues'."""
         by_det = {"review": 2, "review_uninvestigated": 0}
         headline = compute_headline(
             "maintenance",
@@ -958,7 +982,7 @@ class TestReviewHeadline:
         )
         # Should not mention review at all
         if headline:
-            assert "review issue" not in headline.lower()
+            assert "review work item" not in headline.lower()
 
 
 class TestReviewUninvestigatedCount:
@@ -991,15 +1015,17 @@ class TestReviewReminders:
     """Review-related reminders: pending issues + re-review needed."""
 
     def _base_state(self):
-        return {
-            "issues": {
-                "r1": {"status": "open", "detector": "review", "detail": {}},
-                "r2": {
-                    "status": "open",
-                    "detector": "review",
-                    "detail": {"investigation": "done"},
-                },
+        work_items = {
+            "r1": {"status": "open", "detector": "review", "detail": {}},
+            "r2": {
+                "status": "open",
+                "detector": "review",
+                "detail": {"investigation": "done"},
             },
+        }
+        return {
+            "work_items": work_items,
+            "issues": work_items,
             "reminder_history": {},
         }
 
@@ -1011,12 +1037,12 @@ class TestReviewReminders:
         types = [r["type"] for r in reminders]
         assert "review_issues_pending" in types
         msg = next(r for r in reminders if r["type"] == "review_issues_pending")
-        assert "1 review issue" in msg["message"]
+        assert "1 review work item" in msg["message"]
         assert "desloppify show review" in msg["message"]
 
     def test_no_review_pending_when_all_investigated(self):
         state = self._base_state()
-        state["issues"]["r1"]["detail"]["investigation"] = "done too"
+        state["work_items"]["r1"]["detail"]["investigation"] = "done too"
         reminders, _ = compute_reminders(
             state, "typescript", "middle_grind", {}, [], {}, {}, "scan"
         )
@@ -1053,7 +1079,7 @@ class TestReviewReminders:
 
 
 class TestStrategyReviewHint:
-    """Strategy hint should mention review issues when issue_queue action exists."""
+    """Strategy hint should mention review work items when issue_queue action exists."""
 
     def test_review_appended_to_hint(self):
         issues = _issues_dict(
@@ -1172,9 +1198,9 @@ class TestComputeNarrativeContract:
         risk_types = {f["type"] for f in narrative["risk_flags"]}
         assert "high_ignore_suppression" in risk_types
         assert "wontfix_gap" in risk_types
-        assert narrative["strict_target"]["target"] == 95.0
+        assert narrative["strict_target"]["target"] == 85.0
         assert narrative["strict_target"]["current"] == 78.0
-        assert narrative["strict_target"]["gap"] == 17.0
+        assert narrative["strict_target"]["gap"] == 7.0
         assert narrative["strict_target"]["state"] == "below"
 
     def test_strict_target_invalid_config_falls_back(self):
@@ -1195,8 +1221,8 @@ class TestComputeNarrativeContract:
             ),
         )
         strict_target = narrative["strict_target"]
-        assert strict_target["target"] == 95.0
+        assert strict_target["target"] == 85.0
         assert strict_target["current"] == 91.0
-        assert strict_target["gap"] == 4.0
-        assert strict_target["state"] == "below"
+        assert strict_target["gap"] == -6.0
+        assert strict_target["state"] == "above"
         assert "Invalid config `target_strict_score='nope'`" in strict_target["warning"]

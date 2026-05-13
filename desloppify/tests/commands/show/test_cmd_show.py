@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import desloppify.app.commands.show.cmd as show_cmd_mod
 import desloppify.app.commands.show.scope as show_scope_mod
 import desloppify.state as state_mod
-from desloppify.app.commands.helpers.runtime import CommandRuntime
+from desloppify.app.commands.helpers.command_runtime import CommandRuntime
 from desloppify.app.commands.show.cmd import cmd_show
 from desloppify.app.commands.show.formatting import (
     DETAIL_DISPLAY,
@@ -405,8 +405,8 @@ class TestCmdShowBackendIntegration:
                 "scan_path": ".",
                 "dimension_scores": {
                     "Naming quality": {
-                        "score": 88.0,
-                        "strict": 85.0,
+                        "score": 82.0,
+                        "strict": 80.0,
                         "failing": 2,
                         "detectors": {"subjective_assessment": {}},
                     },
@@ -636,6 +636,30 @@ class TestResolveEntity:
         assert entity.kind == "dimension"
         assert entity.is_subjective is False
         assert "structural" in entity.detectors
+
+    def test_show_structural_loads_medium_confidence_matches(self):
+        state = {
+            "issues": {
+                "structural::src/lib.rs::large": {
+                    "detector": "structural",
+                    "file": "src/lib.rs",
+                    "status": "open",
+                    "confidence": "medium",
+                    "summary": "Large file has mixed responsibilities",
+                    "detail": {},
+                }
+            },
+            "scan_path": ".",
+        }
+
+        matches = show_scope_mod.load_matches(
+            state,
+            scope="structural",
+            status_filter="open",
+            chronic=False,
+        )
+
+        assert [item["id"] for item in matches] == ["structural::src/lib.rs::large"]
 
     def test_duplication_is_mechanical_dimension(self):
         entity = resolve_entity("duplication", {})

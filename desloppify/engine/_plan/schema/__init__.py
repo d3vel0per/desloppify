@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any, NotRequired, Required, TypedDict
 
+from desloppify.engine._plan.constants import SYNTHETIC_PREFIXES
 from desloppify.engine._plan.schema.migrations import (
     upgrade_plan_to_v8 as _upgrade_plan_to_v8,
 )
@@ -43,6 +44,7 @@ class ActionStep(TypedDict, total=False):
     title: Required[str]        # Short summary, 1 line
     detail: str                 # Long description, paragraphs OK
     issue_refs: list[str]       # Issue ID suffixes this step addresses
+    effort: str                 # "trivial" | "small" | "medium" | "large"
     done: bool                  # Completion tracking (default False)
 
 
@@ -55,6 +57,9 @@ class Cluster(TypedDict, total=False):
     auto: bool  # True for auto-generated clusters
     cluster_key: str  # Deterministic grouping key (for regeneration)
     action: str | None  # Primary resolution command/guidance text
+    action_type: str
+    execution_policy: str
+    execution_status: str
     user_modified: bool  # True when user manually edits membership
     optional: bool
     thesis: str
@@ -64,6 +69,7 @@ class Cluster(TypedDict, total=False):
     dismissed: list[str]
     agent_safe: bool
     dependency_order: int
+    depends_on_clusters: list[str]
     action_steps: list[ActionStep]
     priority: int
     source_clusters: list[str]
@@ -112,6 +118,43 @@ class PlanStartScores(TypedDict, total=False):
     reset: bool
 
 
+class IssueDisposition(TypedDict, total=False):
+    """Per-issue intent/history accumulated across triage stages.
+
+    Observe writes verdict fields; reflect writes decision fields.
+    NOT derived state — ``plan["clusters"]`` and ``plan["skipped"]`` remain
+    authoritative for "what is actually true now."
+    """
+
+    # Observe writes (what did we find?):
+    verdict: str  # "genuine" | "false positive" | "exaggerated" | "over engineering" | "not worth it"
+    verdict_reasoning: str
+    files_read: list[str]
+    recommendation: str
+
+    # Reflect writes (what should we do about it?):
+    decision: str  # "cluster" | "skip"
+    target: str  # cluster name or skip reason
+    decision_source: str  # "observe_auto" (false-positive auto-skip) | "reflect" (strategy)
+
+
+class ReflectDisposition(TypedDict, total=False):
+    """One issue's disposition as declared by the reflect stage."""
+
+    issue_id: Required[str]
+    decision: Required[str]  # "cluster" | "permanent_skip"
+    target: Required[str]  # cluster name or skip reason tag
+
+
+class ReflectClusterBlueprint(TypedDict, total=False):
+    """A cluster definition declared by the reflect stage."""
+
+    name: Required[str]
+    description: str
+    priority_order: int
+    depends_on: list[str]
+
+
 class TriageStagePayload(TypedDict, total=False):
     """Persisted payload for one triage stage checkpoint."""
 
@@ -120,9 +163,36 @@ class TriageStagePayload(TypedDict, total=False):
     cited_ids: list[str]
     timestamp: str
     issue_count: int
+    dimension_names: list[str]
+    dimension_counts: dict[str, int]
     recurring_dims: list[str]
     confirmed_at: str
     confirmed_text: str
+    assessments: list[dict[str, Any]]
+    # Structured reflect contract (populated only for reflect stage)
+    disposition_ledger: list[ReflectDisposition]
+    cluster_blueprint: list[ReflectClusterBlueprint]
+
+
+class StrategistBriefing(TypedDict, total=False):
+    """Structured strategist output persisted before the triage stages."""
+
+    computed_at: str
+    lookback_scans: int
+    focus_dimensions: list[dict[str, Any]]
+    avoid_areas: list[dict[str, Any]]
+    rework_warnings: list[dict[str, Any]]
+    file_churn_hotspots: list[dict[str, Any]]
+    stagnant_dimensions: list[str]
+    debt_trend: str
+    score_trend: str
+    momentum_dimensions: list[str]
+    executive_summary: str
+    observe_guidance: str
+    reflect_guidance: str
+    organize_guidance: str
+    sense_check_guidance: str
+    anti_patterns: list[dict[str, Any]]
 
 
 class LastTriageSnapshot(TypedDict, total=False):
@@ -152,7 +222,9 @@ class EpicTriageMeta(TypedDict, total=False):
     stage_refresh_required: bool
     last_triage: LastTriageSnapshot
     triage_defer_state: dict[str, Any]
+    issue_dispositions: dict[str, IssueDisposition]
     triage_force_visible: bool
+    strategist_briefing: StrategistBriefing
 
 
 class RefreshState(TypedDict, total=False):
@@ -174,7 +246,7 @@ class PlanModel(TypedDict, total=False):
     overrides: dict[str, ItemOverride]
     clusters: dict[str, Cluster]
     superseded: dict[str, SupersededEntry]
-    promoted_ids: list[str]  # IDs user explicitly positioned via move_items()
+    promoted_ids: list[str]  # IDs explicitly promoted from backlog into the queue
     plan_start_scores: PlanStartScores
     previous_plan_start_scores: PlanStartScores
     refresh_state: RefreshState
@@ -217,10 +289,16 @@ def ensure_plan_defaults(plan: dict[str, Any]) -> None:
 
     Runtime contract is v8-only. Legacy payloads are upgraded in-place once.
     """
+    _upgrade_plan_to_v8(plan)
     defaults = empty_plan()
     for key, value in defaults.items():
         plan.setdefault(key, value)
-    _upgrade_plan_to_v8(plan)
+    subjective_defer_meta = plan.get("subjective_defer_meta")
+    if isinstance(subjective_defer_meta, dict):
+        subjective_defer_meta.pop("force_visible_ids", None)
+    epic_triage_meta = plan.get("epic_triage_meta")
+    if isinstance(epic_triage_meta, dict):
+        epic_triage_meta.pop("triage_force_visible", None)
 
 
 def triage_clusters(plan: dict[str, Any]) -> dict[str, Cluster]:
@@ -230,6 +308,56 @@ def triage_clusters(plan: dict[str, Any]) -> dict[str, Cluster]:
         for name, cluster in plan.get("clusters", {}).items()
         if name.startswith(EPIC_PREFIX)
     }
+
+
+def live_planned_queue_ids(plan: dict[str, Any] | None) -> set[str]:
+    """Return substantive live queue IDs sourced only from ``queue_order``.
+
+    Overrides and clusters are ownership metadata — they must never expand
+    the live queue.  Only explicit ``queue_order`` entries count.
+    """
+    if not isinstance(plan, dict):
+        return set()
+    skipped_ids = set(plan.get("skipped", {}).keys())
+    return {
+        str(issue_id)
+        for issue_id in plan.get("queue_order", [])
+        if isinstance(issue_id, str)
+        and issue_id
+        and issue_id not in skipped_ids
+        and not any(issue_id.startswith(prefix) for prefix in SYNTHETIC_PREFIXES)
+    }
+
+
+def executable_objective_ids(
+    all_objective_ids: set[str],
+    plan: dict[str, Any] | None,
+) -> set[str]:
+    """Return objective IDs eligible for execution.
+
+    Before the plan tracks any queue work at all, all objective IDs are
+    implicitly executable. Once *any* queue items exist — including synthetic
+    review/workflow/triage items — execution becomes queue-driven and only
+    objective IDs explicitly present in ``plan["queue_order"]`` remain
+    eligible for ``next``.
+    """
+    if not isinstance(plan, dict):
+        return set(all_objective_ids)
+    skipped_ids = set(plan.get("skipped", {}).keys())
+    queued_ids = {
+        issue_id
+        for issue_id in plan.get("queue_order", [])
+        if isinstance(issue_id, str)
+        and issue_id
+        and issue_id not in skipped_ids
+    }
+    live_queue_ids = live_planned_queue_ids(plan)
+    queued_objective_ids = all_objective_ids & live_queue_ids
+    if queued_objective_ids:
+        return queued_objective_ids
+    if not queued_ids:
+        return set(all_objective_ids) - skipped_ids
+    return set()
 
 
 def validate_plan(plan: dict[str, Any]) -> None:
@@ -264,6 +392,7 @@ __all__ = [
     "ActionStep",
     "EPIC_PREFIX",
     "EpicTriageMeta",
+    "IssueDisposition",
     "ExecutionLogEntry",
     "PLAN_VERSION",
     "Cluster",
@@ -274,12 +403,15 @@ __all__ = [
     "PlanStartScores",
     "RefreshState",
     "SkipEntry",
+    "StrategistBriefing",
     "SupersededEntry",
     "TriageStagePayload",
     "VALID_EPIC_DIRECTIONS",
     "VALID_SKIP_KINDS",
     "empty_plan",
     "ensure_plan_defaults",
+    "executable_objective_ids",
+    "live_planned_queue_ids",
     "triage_clusters",
     "validate_plan",
 ]

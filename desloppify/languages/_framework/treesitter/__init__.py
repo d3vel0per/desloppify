@@ -6,6 +6,9 @@ Internal layout:
 - ``specs``: language-spec catalogs and variants
 - ``imports``: import graph + resolver/cache helpers
 - ``analysis``: detectors/extractors/complexity helpers
+
+Underscore-prefixed modules at this package root remain compatibility shims only.
+New code and direct tests should import from the grouped namespaces above.
 """
 
 from __future__ import annotations
@@ -50,6 +53,13 @@ def is_parse_cache_enabled() -> bool:
     from .imports.cache import is_parse_cache_enabled as _is_enabled
 
     return _is_enabled()
+
+
+def reset_script_import_caches(scan_path: str | None = None) -> None:
+    """Clear script import resolver caches for a scan path or the whole process."""
+    from .imports.resolvers_scripts import reset_script_import_caches as _reset
+
+    _reset(scan_path)
 
 
 PARSE_INIT_ERRORS: tuple[type[Exception], ...] = (
@@ -155,4 +165,5 @@ __all__ = [
     "make_ast_smells_phase",
     "make_cohesion_phase",
     "make_unused_imports_phase",
+    "reset_script_import_caches",
 ]

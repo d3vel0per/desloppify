@@ -1,20 +1,12 @@
 """Validation and guardrail helpers for triage stage workflow."""
 
 from __future__ import annotations
+from collections.abc import Callable
 
-import argparse
-import re
-from collections import Counter
-from dataclasses import dataclass
-
-from desloppify.app.commands.helpers.runtime import command_runtime
+from desloppify.app.commands.helpers.command_runtime import command_runtime
 from desloppify.base.output.terminal import colorize
 from desloppify.engine.plan_state import save_plan
-from desloppify.engine.plan_triage import (
-    collect_triage_input,
-    detect_recurring_patterns,
-    extract_issue_citations,
-)
+from desloppify.engine.plan_triage import collect_triage_input, detect_recurring_patterns
 from desloppify.state_io import utc_now
 
 from .completion_policy import (
@@ -49,105 +41,35 @@ from .enrich_checks import (
     _steps_without_effort,
     _underspecified_steps,
 )
-from ..confirmations.basic import MIN_ATTESTATION_LEN, validate_attestation
-from ..helpers import (
-    cluster_issue_ids,
-    manual_clusters_with_issues,
-    observe_dimension_breakdown,
+from .reflect_accounting import (
+    ReflectDisposition,
+    analyze_reflect_issue_accounting,
+    parse_reflect_dispositions,
+    validate_reflect_accounting,
 )
-from ..stages.helpers import unclustered_review_issues, unenriched_clusters
+from .organize_policy import (
+    LedgerMismatch,
+    _clusters_enriched_or_error,
+    _manual_clusters_or_error,
+    _organize_report_or_error,
+    _unclustered_review_issues_or_error,
+    _validate_organize_against_ledger_or_error,
+    validate_organize_against_reflect_ledger,
+)
+from .stage_policy import (
+    AutoConfirmStageRequest,
+    ReflectAutoConfirmDeps,
+    auto_confirm_observe_if_attested,
+    auto_confirm_reflect_for_organize,
+    confirm_stage,
+    require_prerequisite,
+)
 
+require_stage_prerequisite = require_prerequisite
+_analyze_reflect_issue_accounting = analyze_reflect_issue_accounting
+_validate_reflect_issue_accounting = validate_reflect_accounting
 
-@dataclass(frozen=True)
-class AutoConfirmStageRequest:
-    """Configuration for one fold-confirm stage auto-confirmation."""
-
-    stage_name: str
-    stage_label: str
-    blocked_heading: str
-    confirm_cmd: str
-    inline_hint: str
-    dimensions: list[str] | None = None
-    cluster_names: list[str] | None = None
-
-
-@dataclass(frozen=True)
-class StagePrerequisite:
-    """One required upstream stage for a triage workflow seam."""
-
-    stage_name: str
-    require_confirmation: bool = False
-
-
-@dataclass(frozen=True)
-class ReflectAutoConfirmDeps:
-    triage_input: object | None = None
-    command_runtime_fn: object | None = None
-    collect_triage_input_fn: object = collect_triage_input
-    detect_recurring_patterns_fn: object = detect_recurring_patterns
-    save_plan_fn: object | None = None
-
-
-_STAGE_PREREQUISITES = {
-    "organize": (
-        StagePrerequisite("observe"),
-        StagePrerequisite("reflect"),
-    ),
-    "enrich": (
-        StagePrerequisite("observe"),
-        StagePrerequisite("reflect"),
-        StagePrerequisite("organize"),
-    ),
-    "sense-check": (
-        StagePrerequisite("enrich", require_confirmation=True),
-    ),
-    "complete:organize": (
-        StagePrerequisite("observe"),
-        StagePrerequisite("organize"),
-    ),
-    "complete:enrich": (
-        StagePrerequisite("observe"),
-        StagePrerequisite("organize"),
-        StagePrerequisite("enrich"),
-    ),
-    "complete:sense-check": (
-        StagePrerequisite("observe"),
-        StagePrerequisite("organize"),
-        StagePrerequisite("enrich"),
-        StagePrerequisite("sense-check"),
-    ),
-}
-
-
-def _missing_stage_prerequisite(
-    stages: dict,
-    *,
-    flow: str,
-) -> StagePrerequisite | None:
-    """Return the first missing upstream stage required by one triage flow."""
-    for prerequisite in _STAGE_PREREQUISITES.get(flow, ()):
-        stage_record = stages.get(prerequisite.stage_name)
-        if stage_record is None:
-            return prerequisite
-        if prerequisite.require_confirmation and not stage_record.get("confirmed_at"):
-            return prerequisite
-    return None
-
-
-def require_stage_prerequisite(
-    stages: dict,
-    *,
-    flow: str,
-    messages: dict[str, tuple[str, str]],
-) -> bool:
-    """Print consistent prerequisite guidance for simple triage stage gates."""
-    missing = _missing_stage_prerequisite(stages, flow=flow)
-    if missing is None:
-        return True
-    blocked_heading, command_hint = messages[missing.stage_name]
-    print(colorize(blocked_heading, "red"))
-    print(colorize(command_hint, "dim"))
-    return False
+RecurringDimensionBuckets = dict[str, dict[str, list[str]]]
 
 
 def _auto_confirm_stage(
@@ -156,35 +78,17 @@ def _auto_confirm_stage(
     stage_record: dict,
     attestation: str | None,
     request: AutoConfirmStageRequest,
-    save_plan_fn=None,
+    save_plan_fn: Callable[..., None] | None = None,
+    utc_now_fn: Callable[[], str] | None = None,
 ) -> bool:
-    """Shared auto-confirm flow for stage fold-confirm operations."""
-    if save_plan_fn is None:
-        save_plan_fn = save_plan
-    if stage_record.get("confirmed_at"):
-        return True
-    if not attestation or len(attestation.strip()) < MIN_ATTESTATION_LEN:
-        print(colorize(f"  {request.blocked_heading}", "red"))
-        print(colorize(f"  Run: {request.confirm_cmd}", "dim"))
-        print(colorize(f"  {request.inline_hint}", "dim"))
-        return False
-
-    confirmed_text = attestation.strip()
-    validation_err = validate_attestation(
-        confirmed_text,
-        request.stage_name,
-        dimensions=request.dimensions,
-        cluster_names=request.cluster_names,
+    return confirm_stage(
+        plan=plan,
+        stage_record=stage_record,
+        attestation=attestation,
+        request=request,
+        save_plan_fn=save_plan_fn,
+        utc_now_fn=utc_now_fn,
     )
-    if validation_err:
-        print(colorize(f"  {validation_err}", "red"))
-        return False
-
-    stage_record["confirmed_at"] = utc_now()
-    stage_record["confirmed_text"] = confirmed_text
-    save_plan_fn(plan)
-    print(colorize(f"  ✓ {request.stage_label} auto-confirmed via --attestation.", "green"))
-    return True
 
 
 def _auto_confirm_observe_if_attested(
@@ -193,25 +97,42 @@ def _auto_confirm_observe_if_attested(
     stages: dict,
     attestation: str | None,
     triage_input,
-    save_plan_fn=None,
 ) -> bool:
-    observe_stage = stages.get("observe")
-    if observe_stage is None:
-        return False
-    _by_dim, dim_names = observe_dimension_breakdown(triage_input)
-    return _auto_confirm_stage(
+    return auto_confirm_observe_if_attested(
         plan=plan,
-        stage_record=observe_stage,
+        stages=stages,
         attestation=attestation,
-        request=AutoConfirmStageRequest(
-            stage_name="observe",
-            stage_label="Observe",
-            blocked_heading="Cannot reflect: observe stage not confirmed.",
-            confirm_cmd="desloppify plan triage --confirm observe",
-            inline_hint="Or pass --attestation to auto-confirm observe inline.",
-            dimensions=dim_names,
+        triage_input=triage_input,
+        save_plan_fn=save_plan,
+        utc_now_fn=utc_now,
+    )
+
+
+def _auto_confirm_reflect_for_organize(
+    *,
+    args,
+    plan: dict,
+    stages: dict,
+    attestation: str | None,
+    deps: ReflectAutoConfirmDeps | None = None,
+) -> bool:
+    resolved_deps = deps or ReflectAutoConfirmDeps()
+    wrapped_deps = ReflectAutoConfirmDeps(
+        triage_input=resolved_deps.triage_input,
+        command_runtime_fn=resolved_deps.command_runtime_fn or command_runtime,
+        collect_triage_input_fn=resolved_deps.collect_triage_input_fn or collect_triage_input,
+        detect_recurring_patterns_fn=(
+            resolved_deps.detect_recurring_patterns_fn or detect_recurring_patterns
         ),
-        save_plan_fn=save_plan_fn,
+        save_plan_fn=resolved_deps.save_plan_fn or save_plan,
+    )
+    return auto_confirm_reflect_for_organize(
+        args=args,
+        plan=plan,
+        stages=stages,
+        attestation=attestation,
+        deps=wrapped_deps,
+        utc_now_fn=utc_now,
     )
 
 
@@ -219,7 +140,7 @@ def _validate_recurring_dimension_mentions(
     *,
     report: str,
     recurring_dims: list[str],
-    recurring: dict,
+    recurring: RecurringDimensionBuckets,
 ) -> bool:
     if not recurring_dims:
         return True
@@ -241,114 +162,6 @@ def _validate_recurring_dimension_mentions(
     return False
 
 
-def _analyze_reflect_issue_accounting(
-    *,
-    report: str,
-    valid_ids: set[str],
-) -> tuple[set[str], list[str], list[str]]:
-    """Return cited, missing, and duplicate issue IDs referenced by reflect."""
-    short_id_buckets: dict[str, list[str]] = {}
-    short_hex_map: dict[str, str] = {}
-    for issue_id in sorted(valid_ids):
-        short_id = issue_id.rsplit("::", 1)[-1]
-        short_id_buckets.setdefault(short_id, []).append(issue_id)
-        if re.fullmatch(r"[0-9a-f]{8,}", short_id):
-            existing = short_hex_map.get(short_id)
-            if existing is None:
-                short_hex_map[short_id] = issue_id
-            elif existing != issue_id:
-                # Ambiguous hex short IDs cannot be resolved safely.
-                short_hex_map.pop(short_id, None)
-
-    def _extract_ledger_key(line: str) -> str | None:
-        match = re.match(r"-\s*(.+?)\s*->", line)
-        if not match:
-            return None
-        token = match.group(1).strip().strip("`").strip()
-        if token.startswith("[") and token.endswith("]"):
-            token = token[1:-1].strip()
-        return token or None
-
-    ledger_hits: Counter[str] | None = None
-    short_id_usage: Counter[str] = Counter()
-    in_ledger = False
-    for raw_line in report.splitlines():
-        line = raw_line.strip()
-        if re.fullmatch(r"##\s+Coverage Ledger", line, re.IGNORECASE):
-            in_ledger = True
-            ledger_hits = Counter()
-            continue
-        if in_ledger and re.match(r"##\s+", line):
-            break
-        if not in_ledger:
-            continue
-        token = _extract_ledger_key(line)
-        if token:
-            if token in valid_ids:
-                ledger_hits[token] += 1
-                continue
-            bucket = short_id_buckets.get(token)
-            if bucket:
-                bucket_index = short_id_usage[token]
-                issue_id = bucket[bucket_index] if bucket_index < len(bucket) else bucket[-1]
-                short_id_usage[token] += 1
-                ledger_hits[issue_id] += 1
-                continue
-        for hex_token in re.findall(r"[0-9a-f]{8,}", line):
-            issue_id = short_hex_map.get(hex_token)
-            if issue_id:
-                ledger_hits[issue_id] += 1
-    if ledger_hits is not None and ledger_hits:
-        cited = set(ledger_hits)
-        duplicates = sorted(issue_id for issue_id, count in ledger_hits.items() if count > 1)
-        missing = sorted(valid_ids - cited)
-        return cited, missing, duplicates
-    cited = extract_issue_citations(report, valid_ids)
-    # Also match valid IDs that appear literally in the report
-    # (handles non-hex IDs like test fixtures).
-    for issue_id in valid_ids:
-        if issue_id in report:
-            cited.add(issue_id)
-    short_hits = Counter(
-        short_hex_map[token]
-        for token in re.findall(r"[0-9a-f]{8,}", report)
-        if token in short_hex_map
-    )
-    duplicates = sorted(issue_id for issue_id, count in short_hits.items() if count > 1)
-    missing = sorted(valid_ids - cited)
-    return cited, missing, duplicates
-
-
-def _validate_reflect_issue_accounting(
-    *,
-    report: str,
-    valid_ids: set[str],
-) -> tuple[bool, set[str], list[str], list[str]]:
-    """Ensure the reflect blueprint accounts for every open review issue exactly once."""
-    cited, missing, duplicates = _analyze_reflect_issue_accounting(
-        report=report,
-        valid_ids=valid_ids,
-    )
-    if not missing and not duplicates:
-        return True, cited, missing, duplicates
-    print(
-        colorize(
-            "  Reflect report must account for every open review issue exactly once.",
-            "red",
-        )
-    )
-    if missing:
-        missing_short = ", ".join(issue_id.rsplit("::", 1)[-1] for issue_id in missing[:10])
-        print(colorize(f"    Missing: {missing_short}", "yellow"))
-    if duplicates:
-        duplicate_short = ", ".join(
-            issue_id.rsplit("::", 1)[-1] for issue_id in duplicates[:10]
-        )
-        print(colorize(f"    Duplicated: {duplicate_short}", "yellow"))
-    print(colorize("  Fix the reflect blueprint before running organize.", "dim"))
-    return False, cited, missing, duplicates
-
-
 def _require_reflect_stage_for_organize(stages: dict) -> bool:
     return require_stage_prerequisite(
         stages,
@@ -364,131 +177,6 @@ def _require_reflect_stage_for_organize(stages: dict) -> bool:
             ),
         },
     )
-
-
-def _auto_confirm_reflect_for_organize(
-    *,
-    args: argparse.Namespace,
-    plan: dict,
-    stages: dict,
-    attestation: str | None,
-    deps: ReflectAutoConfirmDeps | None = None,
-) -> bool:
-    reflect_stage = stages.get("reflect")
-    if reflect_stage is None:
-        return False
-
-    deps = deps or ReflectAutoConfirmDeps()
-    resolved_triage_input = deps.triage_input
-    if resolved_triage_input is None:
-        runtime_factory = deps.command_runtime_fn or command_runtime
-        runtime = runtime_factory(args)
-        resolved_triage_input = deps.collect_triage_input_fn(plan, runtime.state)
-
-    valid_ids = set(resolved_triage_input.open_issues.keys())
-    accounting_ok, cited_ids, missing_ids, duplicate_ids = _validate_reflect_issue_accounting(
-        report=str(reflect_stage.get("report", "")),
-        valid_ids=valid_ids,
-    )
-    if not accounting_ok:
-        return False
-    reflect_stage["cited_ids"] = sorted(cited_ids)
-    reflect_stage["missing_issue_ids"] = missing_ids
-    reflect_stage["duplicate_issue_ids"] = duplicate_ids
-
-    recurring = deps.detect_recurring_patterns_fn(
-        resolved_triage_input.open_issues,
-        resolved_triage_input.resolved_issues,
-    )
-    _by_dim, observe_dims = observe_dimension_breakdown(resolved_triage_input)
-    reflect_dims = sorted(set((list(recurring.keys()) if recurring else []) + observe_dims))
-    reflect_clusters = [name for name in plan.get("clusters", {}) if not plan["clusters"][name].get("auto")]
-    return _auto_confirm_stage(
-        plan=plan,
-        stage_record=reflect_stage,
-        attestation=attestation,
-        request=AutoConfirmStageRequest(
-            stage_name="reflect",
-            stage_label="Reflect",
-            blocked_heading="Cannot organize: reflect stage not confirmed.",
-            confirm_cmd="desloppify plan triage --confirm reflect",
-            inline_hint="Or pass --attestation to auto-confirm reflect inline.",
-            dimensions=reflect_dims,
-            cluster_names=reflect_clusters,
-        ),
-        save_plan_fn=deps.save_plan_fn,
-    )
-
-
-def _manual_clusters_or_error(
-    plan: dict,
-    *,
-    open_review_ids: set[str] | None = None,
-) -> list[str] | None:
-    manual_clusters = manual_clusters_with_issues(plan)
-    if manual_clusters:
-        return manual_clusters
-    if open_review_ids is not None and not open_review_ids:
-        return []
-    any_clusters = [
-        name for name, cluster in plan.get("clusters", {}).items()
-        if cluster_issue_ids(cluster)
-    ]
-    if any_clusters:
-        print(colorize("  Cannot organize: only auto-clusters exist.", "red"))
-        print(colorize("  Create manual clusters that group issues by root cause:", "dim"))
-    else:
-        print(colorize("  Cannot organize: no clusters with issues exist.", "red"))
-    print(colorize('    desloppify plan cluster create <name> --description "..."', "dim"))
-    print(colorize("    desloppify plan cluster add <name> <issue-patterns>", "dim"))
-    return None
-
-
-def _clusters_enriched_or_error(plan: dict) -> bool:
-    gaps = unenriched_clusters(plan)
-    if not gaps:
-        return True
-    print(colorize(f"  Cannot organize: {len(gaps)} cluster(s) need enrichment.", "red"))
-    for name, missing in gaps:
-        print(colorize(f"    {name}: missing {', '.join(missing)}", "yellow"))
-    print()
-    print(colorize("  Each cluster needs a description and action steps:", "dim"))
-    print(colorize('    desloppify plan cluster update <name> --description "what this cluster addresses" --steps "step 1" "step 2"', "dim"))
-    return False
-
-
-def _unclustered_review_issues_or_error(plan: dict, state: dict) -> bool:
-    """Block if open review issues aren't in any manual cluster. Return True if OK."""
-    unclustered = unclustered_review_issues(plan, state)
-    if not unclustered:
-        return True
-    print(colorize(f"  Cannot organize: {len(unclustered)} review issue(s) have no cluster.", "red"))
-    for fid in unclustered[:10]:
-        short = fid.rsplit("::", 2)[-2] if "::" in fid else fid
-        print(colorize(f"    {short}", "yellow"))
-    if len(unclustered) > 10:
-        print(colorize(f"    ... and {len(unclustered) - 10} more", "yellow"))
-    print()
-    print(colorize("  Every review issue needs an action plan. Either:", "dim"))
-    print(colorize("    1. Add to a cluster: desloppify plan cluster add <name> <pattern>", "dim"))
-    print(colorize('    2. Wontfix it: desloppify plan skip --permanent <pattern> --note "reason" --attest "..."', "dim"))
-    return False
-
-
-def _organize_report_or_error(report: str | None) -> str | None:
-    if not report:
-        print(colorize("  --report is required for --stage organize.", "red"))
-        print(colorize("  Summarize your prioritized organization:", "dim"))
-        print(colorize("  - Did you defer contradictory issues before clustering?", "dim"))
-        print(colorize("  - What clusters did you create and why?", "dim"))
-        print(colorize("  - Explicit priority ordering: which cluster 1st, 2nd, 3rd and why?", "dim"))
-        print(colorize("  - What depends on what? What unblocks the most?", "dim"))
-        return None
-    if len(report) < 100:
-        print(colorize(f"  Report too short: {len(report)} chars (minimum 100).", "red"))
-        print(colorize("  Explain what you organized, your priorities, and focus order.", "dim"))
-        return None
-    return report
 
 
 __all__ = [
@@ -519,7 +207,6 @@ __all__ = [
     "_require_prior_strategy_for_confirm",
     "_require_reflect_stage_for_organize",
     "_require_sense_check_stage_for_complete",
-    "_missing_stage_prerequisite",
     "_resolve_completion_strategy",
     "_resolve_confirm_existing_strategy",
     "_underspecified_steps",
@@ -528,6 +215,11 @@ __all__ = [
     "_steps_with_bad_paths",
     "_steps_with_vague_detail",
     "_steps_without_effort",
+    "_validate_organize_against_ledger_or_error",
     "_validate_recurring_dimension_mentions",
+    "LedgerMismatch",
+    "ReflectDisposition",
+    "parse_reflect_dispositions",
     "require_stage_prerequisite",
+    "validate_organize_against_reflect_ledger",
 ]

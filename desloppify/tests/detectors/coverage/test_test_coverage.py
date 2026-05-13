@@ -6,33 +6,24 @@ import math
 
 import pytest
 
-import desloppify.languages.typescript.test_coverage as ts_cov
 from desloppify.engine.detectors.coverage.mapping import (
     _map_test_to_source,
     _strip_test_markers,
     analyze_test_quality,
     get_test_files_for_prod,
     import_based_mapping,
-    naming_based_mapping,
     transitive_coverage,
 )
 from desloppify.engine.detectors.coverage.mapping_imports import (
     _infer_lang_name,
     _parse_test_imports,
-    _resolve_barrel_reexports,
-    _resolve_import,
 )
 from desloppify.engine.detectors.test_coverage.detector import detect_test_coverage
-from desloppify.engine.detectors.test_coverage.heuristics import _has_testable_logic
 from desloppify.engine.detectors.test_coverage.io import (
     clear_coverage_read_warning_cache_for_tests,
 )
 from desloppify.engine.detectors.test_coverage.metrics import _file_loc
 from desloppify.engine.policy.zones import FileZoneMap, Zone, ZoneRule
-from desloppify.languages.python.test_coverage import _strip_py_comment
-from desloppify.languages.typescript.test_coverage import (
-    has_testable_logic as ts_has_testable_logic,
-)
 
 # ── Helpers ────────────────────────────────────────────────
 
@@ -103,6 +94,10 @@ class TestInferLangName:
     def test_prefers_language_with_matching_extensions(self):
         result = _infer_lang_name({"tests/test_utils.py"}, {"src/utils.py"})
         assert result == "python"
+
+    def test_detects_rust_from_rs_files(self):
+        result = _infer_lang_name({"tests/http.rs"}, {"src/lib.rs"})
+        assert result == "rust"
 
     def test_returns_none_when_no_languages_available(self, monkeypatch):
         monkeypatch.setattr("desloppify.languages.available_langs", lambda: [])
@@ -258,6 +253,47 @@ class TestImportBasedMapping:
         }
         result = import_based_mapping(graph, {test_file}, {prod_file}, "typescript")
         assert prod_file in result
+
+
+class TestInlineRustCoverage:
+    def test_detect_test_coverage_counts_inline_rust_tests_without_test_files(
+        self, tmp_path
+    ):
+        source = _write_file(
+            tmp_path,
+            "src/lib.rs",
+            (
+                "pub fn add(a: i32, b: i32) -> i32 {\n"
+                "    let total = a + b;\n"
+                "    if total > 10 {\n"
+                "        return total;\n"
+                "    }\n"
+                "    total\n"
+                "}\n"
+                "\n"
+                "#[cfg(test)]\n"
+                "mod tests {\n"
+                "    #[test]\n"
+                "    fn it_adds() {\n"
+                "        assert_eq!(4, 2 + 2);\n"
+                "    }\n"
+                "}\n"
+            ),
+        )
+        graph = {
+            source: {
+                "imports": set(),
+                "importers": set(),
+                "import_count": 0,
+                "importer_count": 0,
+            }
+        }
+        zone_map = FileZoneMap([source], [])
+
+        entries, potential = detect_test_coverage(graph, zone_map, "rust")
+
+        assert entries == []
+        assert potential >= 3
 
 
 # ── _parse_test_imports ──────────────────────────────────
@@ -935,5 +971,4 @@ class TestDetectTestCoverage:
             if e["detail"]["kind"] in ("untested_module", "untested_critical")
         ]
         assert untested == []
-
 

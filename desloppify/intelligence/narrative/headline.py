@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from ._constants import _history_strict
+from .phase import stable_strict_streak
 
 
 def compute_headline(
@@ -34,10 +35,10 @@ def compute_headline(
         uninvestigated = (open_by_detector or {}).get("review_uninvestigated", 0)
         if uninvestigated > 0:
             review_suffix = (
-                f" ({review_count} review issue{s} \u2014 run `desloppify show review --status open`)"
+                f" ({review_count} review work item{s} \u2014 run `desloppify show review --status open`)"
             )
         else:
-            review_suffix = f" ({review_count} review issue{s} pending)"
+            review_suffix = f" ({review_count} review work item{s} pending)"
 
     headline = _compute_headline_inner(
         phase,
@@ -100,7 +101,7 @@ def _compute_headline_inner(
     # Stagnation — suggest which dimension to focus on
     if phase == "stagnation":
         if strict_score is not None:
-            stuck_scans = min(len(history), 5)
+            stuck_scans = stable_strict_streak(history)
             wontfix = debt.get("wontfix_count", 0)
             # Point to the specific dimension dragging things down
             lowest_dims = dimensions.get("lowest_dimensions", [])

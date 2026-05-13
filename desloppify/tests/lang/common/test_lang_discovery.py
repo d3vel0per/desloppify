@@ -8,9 +8,9 @@ import pytest
 
 import desloppify.base.registry as core_registry_mod
 import desloppify.engine._scoring.policy.core as scoring_policy_mod
-from desloppify.languages import discovery as discovery_mod
-from desloppify.languages import registry_state
-from desloppify.languages._framework.discovery import load_all, raise_load_errors
+import desloppify.languages._framework.registry.discovery as discovery_mod
+import desloppify.languages._framework.registry.state as registry_state
+from desloppify.languages._framework.registry.discovery import load_all, raise_load_errors
 
 
 def test_raise_load_errors_includes_module_name_and_exception_type(monkeypatch):
@@ -197,3 +197,23 @@ def test_load_all_propagates_unexpected_user_plugin_errors(monkeypatch, tmp_path
     registry_state.set_load_errors({})
     with pytest.raises(RuntimeError, match="plugin gate crash"):
         load_all()
+
+
+def test_reset_runtime_state_clears_registry_and_hooks():
+    saved_registry = {name: registry_state.get(name) for name in registry_state.all_keys()}
+    saved_attempted = registry_state.was_load_attempted()
+    saved_errors = dict(registry_state.get_load_errors())
+
+    registry_state.register("python", object())
+    registry_state.register_hook("python", "test_coverage", object())
+
+    discovery_mod.reset_runtime_state()
+
+    assert registry_state.all_keys() == []
+    assert registry_state.get_hook("python", "test_coverage") is None
+
+    # Restore original state so subsequent tests find all languages registered.
+    for name, cfg in saved_registry.items():
+        registry_state.register(name, cfg)
+    registry_state.set_load_attempted(saved_attempted)
+    registry_state.set_load_errors(saved_errors)

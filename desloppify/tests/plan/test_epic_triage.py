@@ -10,14 +10,12 @@ from desloppify.engine._plan.triage.core import (
     collect_triage_input,
     parse_triage_result,
 )
-from desloppify.engine._plan.reconcile import reconcile_plan_after_scan
 from desloppify.engine._plan.schema import (
     EPIC_PREFIX,
     VALID_EPIC_DIRECTIONS,
     VALID_SKIP_KINDS,
     empty_plan,
     ensure_plan_defaults,
-    triage_clusters,
 )
 from desloppify.engine._plan.policy.stale import review_issue_snapshot_hash
 from desloppify.engine._plan.sync.triage import (
@@ -30,11 +28,12 @@ from desloppify.engine._work_queue.synthetic import build_triage_stage_items
 # Helpers
 # ---------------------------------------------------------------------------
 
+
 def _state_with_review_issues(*ids: str) -> dict:
     """Build minimal state with open review issues."""
-    issues = {}
+    work_items = {}
     for fid in ids:
-        issues[fid] = {
+        work_items[fid] = {
             "status": "open",
             "detector": "review",
             "file": "test.py",
@@ -43,16 +42,28 @@ def _state_with_review_issues(*ids: str) -> dict:
             "tier": 2,
             "detail": {"dimension": "abstraction_fitness"},
         }
-    return {"issues": issues, "scan_count": 5, "dimension_scores": {}}
+    return {
+        "work_items": work_items,
+        "issues": work_items,
+        "scan_count": 5,
+        "dimension_scores": {},
+    }
 
 
 def _state_empty() -> dict:
-    return {"issues": {}, "scan_count": 1, "dimension_scores": {}}
+    work_items: dict[str, dict] = {}
+    return {
+        "work_items": work_items,
+        "issues": work_items,
+        "scan_count": 1,
+        "dimension_scores": {},
+    }
 
 
 # ---------------------------------------------------------------------------
 # Schema tests
 # ---------------------------------------------------------------------------
+
 
 class TestSchemaDefaults:
     def test_empty_plan_has_triage_meta(self):
@@ -64,6 +75,7 @@ class TestSchemaDefaults:
     def test_plan_version_is_current(self):
         plan = empty_plan()
         from desloppify.engine._plan.schema import PLAN_VERSION
+
         assert plan["version"] == PLAN_VERSION
 
     def test_ensure_defaults_adds_meta_to_old_plan(self):
@@ -87,6 +99,7 @@ class TestSchemaDefaults:
 # ---------------------------------------------------------------------------
 # Snapshot hash tests
 # ---------------------------------------------------------------------------
+
 
 class TestSnapshotHash:
     def test_empty_state_returns_empty_hash(self):
@@ -131,7 +144,35 @@ class TestSnapshotHash:
 # Sync triage needed tests
 # ---------------------------------------------------------------------------
 
+
 class TestSyncTriageNeeded:
+    def test_workflow_resolution_marker_injects_triage_and_clears_marker(self):
+        plan = empty_plan()
+        plan["refresh_state"] = {"workflow_plan_just_resolved": True}
+        plan["epic_triage_meta"] = {
+            "triage_recommended": True,
+            "triage_defer_state": {"defer_count": 2},
+        }
+        state = _state_with_review_issues("r1", "r2")
+
+        result = sync_triage_needed(plan, state)
+
+        assert result.injected == list(TRIAGE_STAGE_IDS)
+        assert plan["queue_order"][: len(TRIAGE_STAGE_IDS)] == list(TRIAGE_STAGE_IDS)
+        assert plan["epic_triage_meta"]["active_triage_issue_ids"] == ["r1", "r2"]
+        assert "workflow_plan_just_resolved" not in plan["refresh_state"]
+        assert "triage_recommended" not in plan["epic_triage_meta"]
+        assert "triage_defer_state" not in plan["epic_triage_meta"]
+
+    def test_workflow_resolution_marker_is_consumed_without_open_reviews(self):
+        plan = empty_plan()
+        plan["refresh_state"] = {"workflow_plan_just_resolved": True}
+
+        result = sync_triage_needed(plan, _state_empty())
+
+        assert result.injected == []
+        assert "workflow_plan_just_resolved" not in plan["refresh_state"]
+
     def test_injects_on_new_issues(self):
         plan = empty_plan()
         state = _state_with_review_issues("r1", "r2")
@@ -176,7 +217,7 @@ class TestSyncTriageNeeded:
         plan = empty_plan()
         plan["epic_triage_meta"] = {"issue_snapshot_hash": h}
         # Resolve r2
-        state["issues"]["r2"]["status"] = "fixed"
+        state["work_items"]["r2"]["status"] = "fixed"
         result = sync_triage_needed(plan, state)
         assert result.injected
 
@@ -186,7 +227,7 @@ class TestSyncTriageNeeded:
         state = _state_with_review_issues("r1")
         sync_triage_needed(plan, state)
         assert plan["queue_order"][0] == "existing_item"
-        assert plan["queue_order"][1] == "triage::observe"
+        assert plan["queue_order"][1] == "triage::strategize"
 
     def test_skips_confirmed_stages(self):
         """Stages already confirmed in meta are not injected."""
@@ -300,8 +341,14 @@ class TestSyncTriageNeeded:
         plan["queue_order"] = ["some-objective-item"]
         plan["epic_triage_meta"] = {
             "triage_stages": {
-                "observe": {"report": "analysis", "confirmed_at": "2026-01-01T00:00:00Z"},
-                "reflect": {"report": "strategy", "confirmed_at": "2026-01-01T00:01:00Z"},
+                "observe": {
+                    "report": "analysis",
+                    "confirmed_at": "2026-01-01T00:00:00Z",
+                },
+                "reflect": {
+                    "report": "strategy",
+                    "confirmed_at": "2026-01-01T00:01:00Z",
+                },
             },
             # triaged_ids and issue_snapshot_hash NOT set (never completed)
         }
@@ -394,13 +441,14 @@ class TestSyncTriageNeeded:
         assert third.deferred is False
         assert "triage::observe" in third.injected
         assert bool(plan["epic_triage_meta"].get("triage_force_visible")) is True
-        assert plan["queue_order"][0] == "triage::observe"
+        assert plan["queue_order"][0] == "triage::strategize"
         assert "unused::obj" in plan["queue_order"]
 
 
 # ---------------------------------------------------------------------------
 # is_triage_stale tests
 # ---------------------------------------------------------------------------
+
 
 class TestIsTriageStale:
     def test_not_stale_when_no_issues_and_no_stages(self):
@@ -460,6 +508,7 @@ class TestIsTriageStale:
 # Build triage item tests
 # ---------------------------------------------------------------------------
 
+
 class TestBuildTriageStageItems:
     def test_returns_empty_when_not_in_queue(self):
         plan = empty_plan()
@@ -471,13 +520,13 @@ class TestBuildTriageStageItems:
         plan["queue_order"] = list(TRIAGE_STAGE_IDS)
         state = _state_with_review_issues("r1", "r2")
         items = build_triage_stage_items(plan, state)
-        assert len(items) == 6
+        assert len(items) == 7
         assert all(it["tier"] == 1 for it in items)
         assert all(it["kind"] == "workflow_stage" for it in items)
-        assert items[0]["id"] == "triage::observe"
+        assert items[0]["id"] == "triage::strategize"
         assert (
             items[0]["primary_command"]
-            == "desloppify plan triage --run-stages --runner codex --only-stages observe"
+            == "desloppify plan triage --run-stages --runner codex --only-stages strategize"
         )
 
     def test_counts_issues(self):
@@ -492,11 +541,11 @@ class TestBuildTriageStageItems:
         plan["queue_order"] = list(TRIAGE_STAGE_IDS)
         state = _state_with_review_issues("r1")
         items = build_triage_stage_items(plan, state)
-        # observe has no dependencies
+        # strategize has no dependencies
         assert items[0]["blocked_by"] == []
         assert not items[0]["is_blocked"]
-        # reflect depends on observe
-        assert "triage::observe" in items[1]["blocked_by"]
+        # observe depends on strategize
+        assert "triage::strategize" in items[1]["blocked_by"]
         assert items[1]["is_blocked"]
 
     def test_skips_confirmed_stages(self):
@@ -531,14 +580,23 @@ class TestBuildTriageStageItems:
 
     def test_missing_queue_id_for_unconfirmed_stage_is_still_rendered(self):
         plan = empty_plan()
-        plan["queue_order"] = ["triage::enrich", "triage::sense-check", "triage::commit"]
+        plan["queue_order"] = [
+            "triage::enrich",
+            "triage::sense-check",
+            "triage::commit",
+        ]
         plan["epic_triage_meta"] = {
             "triage_stages": {"organize": {"report": "cluster plan"}},
         }
         state = _state_with_review_issues("r1")
         items = build_triage_stage_items(plan, state)
         ids = [it["id"] for it in items]
-        assert ids == ["triage::organize", "triage::enrich", "triage::sense-check", "triage::commit"]
+        assert ids == [
+            "triage::organize",
+            "triage::enrich",
+            "triage::sense-check",
+            "triage::commit",
+        ]
         enrich = next(it for it in items if it["id"] == "triage::enrich")
         assert enrich["blocked_by"] == ["triage::organize"]
 
@@ -547,26 +605,60 @@ class TestBuildTriageStageItems:
 # Collect triage input tests
 # ---------------------------------------------------------------------------
 
+
 class TestCollectTriageInput:
     def test_collects_open_review_issues(self):
         plan = empty_plan()
         state = _state_with_review_issues("r1", "r2")
-        state["issues"]["u1"] = {"status": "open", "detector": "unused"}
+        state["work_items"]["u1"] = {"status": "open", "detector": "unused"}
         si = collect_triage_input(plan, state)
-        assert len(si.open_issues) == 2
-        assert "r1" in si.open_issues
-        assert len(si.mechanical_issues) == 1
-        assert "u1" in si.mechanical_issues
+        assert len(si.review_issues) == 2
+        assert "r1" in si.review_issues
+        assert len(si.objective_backlog_issues) == 1
+        assert "u1" in si.objective_backlog_issues
 
-    def test_includes_existing_epics(self):
+    def test_includes_existing_clusters(self):
         plan = empty_plan()
         plan["clusters"]["epic/test"] = {
-            "name": "epic/test", "thesis": "test", "direction": "delete",
-            "issue_ids": [], "auto": True, "cluster_key": "epic::epic/test",
+            "name": "epic/test",
+            "thesis": "test",
+            "direction": "delete",
+            "issue_ids": [],
+            "auto": True,
+            "cluster_key": "epic::epic/test",
         }
         state = _state_with_review_issues("r1")
         si = collect_triage_input(plan, state)
-        assert "epic/test" in si.existing_epics
+        assert "epic/test" in si.existing_clusters
+
+    def test_collects_non_epic_auto_clusters_separately(self):
+        plan = empty_plan()
+        plan["clusters"]["epic/test"] = {
+            "name": "epic/test",
+            "thesis": "test",
+            "direction": "delete",
+            "issue_ids": [],
+            "auto": True,
+            "cluster_key": "epic::epic/test",
+        }
+        plan["clusters"]["auto/unused-imports"] = {
+            "name": "auto/unused-imports",
+            "issue_ids": ["u1"],
+            "auto": True,
+            "description": "Remove unused imports",
+            "action": "desloppify autofix import-cleanup --dry-run",
+        }
+        state = _state_with_review_issues("r1")
+        state["work_items"]["u1"] = {"status": "open", "detector": "unused"}
+
+        si = collect_triage_input(plan, state)
+
+        assert "epic/test" in si.existing_clusters
+        assert "auto/unused-imports" not in si.existing_clusters
+        assert "auto/unused-imports" in si.auto_clusters
+        assert si.auto_clusters["auto/unused-imports"]["action"] == (
+            "desloppify autofix import-cleanup --dry-run"
+        )
 
     def test_tracks_new_since_last(self):
         plan = empty_plan()
@@ -580,6 +672,7 @@ class TestCollectTriageInput:
 # ---------------------------------------------------------------------------
 # Parse triage result tests
 # ---------------------------------------------------------------------------
+
 
 class TestParseTriageResult:
     def test_parses_valid_result(self):
@@ -600,9 +693,7 @@ class TestParseTriageResult:
                     "status": "pending",
                 }
             ],
-            "dismissed_issues": [
-                {"issue_id": "r3", "reason": "false positive"}
-            ],
+            "dismissed_issues": [{"issue_id": "r3", "reason": "false positive"}],
             "priority_rationale": "because",
         }
         result = parse_triage_result(raw, valid_ids)
@@ -654,6 +745,7 @@ class TestParseTriageResult:
 # ---------------------------------------------------------------------------
 # Apply triage to plan tests
 # ---------------------------------------------------------------------------
+
 
 class TestApplyTriageToPlan:
     def test_creates_epics(self):

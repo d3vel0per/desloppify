@@ -90,12 +90,51 @@ def _mock_policy(objective_count: int = 0) -> SimpleNamespace:
     )
 
 
-def _mock_queue_context(objective_count: int = 0) -> SimpleNamespace:
+def _mock_queue_context(
+    objective_count: int = 0,
+    *,
+    execution_count: int | None = None,
+) -> SimpleNamespace:
     """Create a mock QueueContext with the given objective count."""
+    snapshot = SimpleNamespace(
+        objective_in_scope_count=objective_count,
+        planned_objective_count=objective_count,
+        objective_execution_count=execution_count if execution_count is not None else objective_count,
+        all_postflight_review_items=(),
+    )
     return SimpleNamespace(
         plan=None,
         target_strict=95.0,
         policy=_mock_policy(objective_count),
+        snapshot=snapshot,
+    )
+
+
+def _mock_queue_context_with_reviews(
+    *,
+    objective_count: int = 0,
+    execution_count: int | None = None,
+    review_dims: tuple[str, ...] = (),
+) -> SimpleNamespace:
+    items = tuple(
+        {
+            "kind": "issue",
+            "detector": "review",
+            "detail": {"dimension": dimension},
+        }
+        for dimension in review_dims
+    )
+    snapshot = SimpleNamespace(
+        objective_in_scope_count=objective_count,
+        planned_objective_count=objective_count,
+        objective_execution_count=execution_count if execution_count is not None else objective_count,
+        all_postflight_review_items=items,
+    )
+    return SimpleNamespace(
+        plan=None,
+        target_strict=95.0,
+        policy=_mock_policy(objective_count),
+        snapshot=snapshot,
     )
 
 
@@ -115,13 +154,16 @@ def test_blocked_when_open_objective_items(capsys):
 def test_subjective_review_backlog_blocks_preflight(capsys):
     """Open review findings in scored dimensions block rerun preflight."""
     state = _state_with_prior_review()
-    state["issues"] = {
+    state["work_items"] = {
         "review::naming": _review_issue(
             issue_id="review::naming",
             dimension="naming_quality",
         )
     }
-    with patch(_QUEUE_CONTEXT, return_value=_mock_queue_context(objective_count=0)):
+    with patch(
+        _QUEUE_CONTEXT,
+        return_value=_mock_queue_context_with_reviews(review_dims=("naming_quality",)),
+    ):
         with pytest.raises(CommandError) as exc:
             review_rerun_preflight(state, _make_args())
         assert exc.value.exit_code == 1
@@ -133,13 +175,16 @@ def test_subjective_review_backlog_blocks_preflight(capsys):
 def test_subjective_concerns_backlog_blocks_preflight(capsys):
     """Open concerns findings in scored dimensions block rerun preflight."""
     state = _state_with_prior_review()
-    state["issues"] = {
+    state["work_items"] = {
         "concerns::naming": _concern_issue(
             issue_id="concerns::naming",
             dimension="naming_quality",
         )
     }
-    with patch(_QUEUE_CONTEXT, return_value=_mock_queue_context(objective_count=0)):
+    with patch(
+        _QUEUE_CONTEXT,
+        return_value=_mock_queue_context_with_reviews(review_dims=("naming_quality",)),
+    ):
         with pytest.raises(CommandError) as exc:
             review_rerun_preflight(state, _make_args())
         assert exc.value.exit_code == 1
@@ -151,35 +196,24 @@ def test_subjective_concerns_backlog_blocks_preflight(capsys):
 def test_subjective_review_backlog_is_dimension_filtered():
     """Rerun targeting one scored dimension ignores review backlog in others."""
     state = _state_with_prior_review()
-    state["issues"] = {
+    state["work_items"] = {
         "review::logic": _review_issue(
             issue_id="review::logic",
             dimension="logic_clarity",
         )
     }
     args = _make_args(dimensions="naming_quality")
-    with patch(_QUEUE_CONTEXT, return_value=_mock_queue_context(objective_count=0)):
+    with patch(
+        _QUEUE_CONTEXT,
+        return_value=_mock_queue_context_with_reviews(review_dims=("logic_clarity",)),
+    ):
         review_rerun_preflight(state, args)
 
 
 def test_subjective_assessment_queue_items_do_not_block_targeted_rerun():
     """Visible rerun actions should not fall back to objective backlog counts."""
     state = _state_with_prior_review()
-    queue = {
-        "items": [
-            {
-                "detector": "subjective_assessment",
-                "detail": {"dimension": "naming_quality"},
-            }
-        ]
-    }
-    with (
-        patch(_QUEUE_CONTEXT, return_value=_mock_queue_context(objective_count=20)),
-        patch(
-            "desloppify.app.commands.review.preflight.build_work_queue",
-            return_value=queue,
-        ),
-    ):
+    with patch(_QUEUE_CONTEXT, return_value=_mock_queue_context(objective_count=0)):
         review_rerun_preflight(state, _make_args(dimensions="naming_quality"))
 
 
@@ -213,6 +247,20 @@ def test_allowed_when_queue_empty():
     with patch(_QUEUE_CONTEXT, return_value=_mock_queue_context(objective_count=0)):
         # Should not raise
         review_rerun_preflight(state, _make_args())
+
+
+def test_phase_parked_objective_items_do_not_block(capsys):
+    """Objective items parked behind a phase gate should not block review reruns."""
+    state = _state_with_prior_review()
+    # 12 planned objective items, but 0 in current execution phase
+    ctx = _mock_queue_context(objective_count=12, execution_count=0)
+    with patch(_QUEUE_CONTEXT, return_value=ctx):
+        # Should NOT raise — items are not actionable right now
+        review_rerun_preflight(state, _make_args())
+
+    # No error output about blocking
+    err = capsys.readouterr().err
+    assert "Blocked" not in err
 
 
 def test_force_review_rerun_bypasses_check(capsys):
@@ -420,47 +468,17 @@ def test_targeting_mix_of_scored_and_unscored_blocks_and_suggests(capsys):
     assert "--dimensions logic_clarity" in err
 
 
-def test_targeted_rerun_ignores_unrelated_objective_backlog(monkeypatch):
-    """Targeted reruns ignore objective backlog outside the requested dimensions."""
+def test_targeted_rerun_blocks_on_any_objective_backlog(capsys):
+    """Targeted reruns remain blocked while any in-scope objective backlog exists."""
     state = _state_with_prior_review()
     args = _make_args(dimensions="naming_quality")
-    monkeypatch.setattr(
-        "desloppify.app.commands.review.preflight.build_work_queue",
-        lambda *_args, **_kwargs: {
-            "items": [
-                _objective_issue(
-                    issue_id="smells::logic",
-                    dimension="logic_clarity",
-                )
-            ]
-        },
-    )
-    with patch(_QUEUE_CONTEXT, return_value=_mock_queue_context(objective_count=3)):
-        review_rerun_preflight(state, args)
-
-
-def test_targeted_rerun_blocks_on_same_scope_objective_backlog(capsys, monkeypatch):
-    """Targeted reruns still block on objective backlog in the same dimensions."""
-    state = _state_with_prior_review()
-    args = _make_args(dimensions="naming_quality")
-    monkeypatch.setattr(
-        "desloppify.app.commands.review.preflight.build_work_queue",
-        lambda *_args, **_kwargs: {
-            "items": [
-                _objective_issue(
-                    issue_id="smells::naming",
-                    dimension="naming_quality",
-                )
-            ]
-        },
-    )
     with patch(_QUEUE_CONTEXT, return_value=_mock_queue_context(objective_count=3)):
         with pytest.raises(CommandError) as exc:
             review_rerun_preflight(state, args)
         assert exc.value.exit_code == 1
 
     err = capsys.readouterr().err
-    assert "Open objective issue(s): 1" in err
+    assert "Open objective issue(s): 3" in err
 
 
 def test_no_dimensions_flag_blocks_on_any_scored(capsys):

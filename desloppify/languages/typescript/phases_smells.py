@@ -12,9 +12,9 @@ from desloppify.languages._framework.base.smell_contracts import (
 )
 from desloppify.languages._framework.base.types import LangRuntimeContract
 from desloppify.languages._framework.issue_factories import make_smell_issues
-import desloppify.languages.typescript.detectors.react_context as react_context_mod
-import desloppify.languages.typescript.detectors.react_hook_bloat as react_hook_bloat_mod
-import desloppify.languages.typescript.detectors.react_state_sync as react_state_sync_mod
+import desloppify.languages.typescript.detectors.react.context as react_context_mod
+import desloppify.languages.typescript.detectors.react.hook_bloat as react_hook_bloat_mod
+import desloppify.languages.typescript.detectors.react.state_sync as react_state_sync_mod
 import desloppify.languages.typescript.detectors.smells as smells_detector_mod
 from desloppify.state_io import Issue
 
@@ -106,10 +106,12 @@ def phase_smells(path: Path, lang: LangRuntimeContract) -> tuple[list[Issue], di
     if bool_entries:
         log(f"         react: {len(bool_entries)} boolean state explosions")
 
-    return results, {
+    potentials: dict[str, int] = {
         "smells": adjust_potential(lang.zone_map, total_smell_files),
         "react": total_effects,
     }
+
+    return results, potentials
 
 
 __all__ = ["phase_smells"]
